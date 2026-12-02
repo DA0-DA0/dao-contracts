@@ -742,7 +742,8 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(150u128)
     );
-    // floor(50 * 301 / 151) = 99
+    // floor(50 * 301 / 151) = 99. that is exactly 99% of the 100
+    // staked, so the rounding loss guard accepts the stake.
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR2.to_string()),
         Uint128::from(99u128)
@@ -1380,6 +1381,7 @@ struct InflationAttackResult {
     attacker_initial: Uint128,
     attacker_final: Uint128,
     victim_shares: Uint128,
+    victim_rejected: bool,
     victim_final: Uint128,
 }
 
@@ -1437,14 +1439,24 @@ fn run_inflation_attack(
     .unwrap();
     app.update_block(next_block);
 
-    stake_tokens(
+    // the victim's stake is rejected if it would lose more than 1% to
+    // rounding.
+    let victim_rejected = match stake_tokens(
         &mut app,
         &staking_addr,
         &cw20_addr,
         mock_info(victim, &[]),
         Uint128::new(deposit),
-    )
-    .unwrap();
+    ) {
+        Ok(_) => false,
+        Err(err) => {
+            assert_eq!(
+                err.downcast::<ContractError>().unwrap(),
+                ContractError::StakeRoundingLoss {}
+            );
+            true
+        }
+    };
     app.update_block(next_block);
     let victim_shares = query_staked_balance(&app, &staking_addr, victim);
 
@@ -1490,6 +1502,7 @@ fn run_inflation_attack(
         attacker_initial,
         attacker_final: get_balance(&app, &cw20_addr, attacker),
         victim_shares,
+        victim_rejected,
         victim_final: get_balance(&app, &cw20_addr, victim),
     }
 }
@@ -1508,6 +1521,9 @@ fn test_first_depositor_inflation_attack_is_unprofitable() {
         (donation * 19 / 10, false),
         (donation, true),
         (donation * 19 / 10, true),
+        // large enough to lose less than 1% to rounding, so accepted.
+        (donation * 100, false),
+        (donation * 100, true),
     ] {
         let result = run_inflation_attack(donation, deposit, attacker_exits_first);
         assert!(
@@ -1519,11 +1535,18 @@ fn test_first_depositor_inflation_attack_is_unprofitable() {
             result.attacker_initial,
             result.attacker_final,
         );
-        assert!(
-            !result.victim_shares.is_zero(),
-            "victim received no shares for deposit {}",
-            deposit,
-        );
+        if result.victim_rejected {
+            // a deposit that would lose more than 1% to rounding is
+            // rejected, and the victim keeps their tokens.
+            assert!(deposit < donation * 100);
+            assert_eq!(result.victim_final, Uint128::new(deposit));
+        } else {
+            assert!(
+                !result.victim_shares.is_zero(),
+                "victim received no shares for deposit {}",
+                deposit,
+            );
+        }
         // rounding can still cost the victim, but never more than it
         // costs the attacker: this is griefing, not theft.
         let attacker_loss = result.attacker_initial - result.attacker_final;
@@ -1759,4 +1782,180 @@ fn test_fund_rejected_while_nothing_staked() {
     .downcast()
     .unwrap();
     assert_eq!(err, ContractError::FundWhileNothingStaked {});
+}
+
+/// Many victims staking into an inflated pool each lose a little to
+/// rounding, and the attacker's single share collects it. The rounding
+/// loss guard rejects the stakes that lose the most, so the attacker
+/// still ends with less than they started with.
+#[test]
+fn test_multi_victim_inflation_attack_is_unprofitable() {
+    let donation = 1_000_000u128;
+    let attacker = ADDR1;
+    let victims = [
+        "victim1", "victim2", "victim3", "victim4", "victim5", "victim6", "victim7", "victim8",
+        "victim9",
+    ];
+    // the first four land near the worst rounding boundaries and would
+    // each lose 4% to 33%. the rest lose under 1%.
+    let deposits = [
+        1_000_001u128,
+        1_333_335,
+        1_666_668,
+        2_000_002,
+        50_000_001,
+        75_000_003,
+        100_000_007,
+        123_456_789,
+        200_000_001,
+    ];
+    let mut initial_balances = vec![Cw20Coin {
+        address: attacker.to_string(),
+        amount: Uint128::new(donation + 1),
+    }];
+    for (victim, deposit) in victims.iter().zip(deposits) {
+        initial_balances.push(Cw20Coin {
+            address: victim.to_string(),
+            amount: Uint128::new(deposit),
+        });
+    }
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(&mut app, initial_balances, None);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        attacker,
+        Uint128::new(donation),
+    )
+    .unwrap();
+
+    for (i, (victim, deposit)) in victims.iter().zip(deposits).enumerate() {
+        let res = stake_tokens(
+            &mut app,
+            &staking_addr,
+            &cw20_addr,
+            mock_info(victim, &[]),
+            Uint128::new(deposit),
+        );
+        app.update_block(next_block);
+        if i < 4 {
+            let err: ContractError = res.unwrap_err().downcast().unwrap();
+            assert_eq!(err, ContractError::StakeRoundingLoss {});
+            assert_eq!(
+                get_balance(&app, &cw20_addr, *victim),
+                Uint128::new(deposit)
+            );
+            assert_eq!(
+                query_staked_balance(&app, &staking_addr, *victim),
+                Uint128::zero()
+            );
+        } else {
+            res.unwrap();
+            // accepted stakes keep at least 99% of their value.
+            let value = query_staked_value(&app, &staking_addr, *victim);
+            assert!(value.full_mul(100u128) >= Uint128::new(deposit).full_mul(99u128));
+        }
+    }
+
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    let attacker_final = get_balance(&app, &cw20_addr, attacker);
+    assert!(
+        attacker_final < Uint128::new(donation + 1),
+        "attacker started with {} and ended with {}",
+        donation + 1,
+        attacker_final,
+    );
+}
+
+/// In an ordinary pool with rewards, normal stakes are accepted and only
+/// tiny ones, which would lose more than 1% to rounding, are rejected.
+#[test]
+fn test_stake_rounding_loss_in_pool_with_rewards() {
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(2_000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1_000),
+            },
+        ],
+        None,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(1_000),
+    )
+    .unwrap();
+    // rewards double the share price.
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(1_000),
+    )
+    .unwrap();
+
+    // 500 tokens mint floor(500 * 1001 / 2001) = 250 shares, worth
+    // floor(250 * 2501 / 1251) = 499.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::new(250)
+    );
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR2),
+        Uint128::new(499)
+    );
+
+    // 3 tokens mint 1 share worth 2, a 33% loss, so it is rejected and
+    // the staker keeps their tokens.
+    let err: ContractError = stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(3),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::StakeRoundingLoss {});
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(500));
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::new(250)
+    );
 }

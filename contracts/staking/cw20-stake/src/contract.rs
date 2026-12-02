@@ -152,6 +152,12 @@ pub fn execute_stake(
     if amount_to_stake.is_zero() {
         return Err(ContractError::StakeTooSmall {});
     }
+    let new_balance = balance.checked_add(amount).map_err(StdError::overflow)?;
+    // reject stakes whose shares would be worth noticeably less than
+    // what was sent. see `math::MIN_STAKE_VALUE_PERCENT`.
+    if !math::stake_keeps_value(staked_total, new_balance, amount, amount_to_stake) {
+        return Err(ContractError::StakeRoundingLoss {});
+    }
     STAKED_BALANCES.update(
         deps.storage,
         &sender,
@@ -166,10 +172,7 @@ pub fn execute_stake(
             Ok(total.unwrap().checked_add(amount_to_stake)?)
         },
     )?;
-    BALANCE.save(
-        deps.storage,
-        &balance.checked_add(amount).map_err(StdError::overflow)?,
-    )?;
+    BALANCE.save(deps.storage, &new_balance)?;
     let hook_msgs = stake_hook_msgs(HOOKS, deps.storage, sender.clone(), amount_to_stake)?;
     Ok(Response::new()
         .add_submessages(hook_msgs)

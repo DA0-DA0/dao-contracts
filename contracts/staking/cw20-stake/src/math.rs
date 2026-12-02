@@ -114,6 +114,48 @@ pub(crate) fn amount_to_claim(staked_total: Uint128, balance: Uint128, ask: Uint
         .unwrap()
 }
 
+/// The smallest share of a stake's value, in percent, that the
+/// minted shares must be worth right after staking.
+///
+/// The virtual offset makes a single inflation attack against one
+/// victim unprofitable, but while the share price is inflated every
+/// stake still rounds down by up to one share's price, and that loss
+/// goes to the existing shares. An attacker holding the only share can
+/// collect it from many victims in a row and come out ahead. Rejecting
+/// any stake that would lose more than 1% to rounding bounds what each
+/// victim can lose, and keeps the attack unprofitable.
+///
+/// In a pool without rewards (or a new pool) shares are worth exactly
+/// what was staked, so this never triggers. In a pool with rewards it
+/// rejects stakes smaller than about 100 share prices, which only
+/// matters for tokens with almost no decimals.
+pub(crate) const MIN_STAKE_VALUE_PERCENT: u128 = 99;
+
+/// Returns whether `shares` minted for `sent` tokens are worth at least
+/// `MIN_STAKE_VALUE_PERCENT` of `sent` once the stake is applied.
+///
+/// # Arguments
+///
+/// * `staked_total` - The number of shares staked before this stake.
+/// * `new_balance` - The contract's balance including `sent`.
+/// * `sent` - The number of tokens being staked.
+/// * `shares` - The shares minted for `sent`, from `amount_to_stake`.
+///
+/// This can not panic or overflow. `shares <= sent` and
+/// `staked_total <= balance`, so the post-stake share total is at most
+/// `new_balance` and fits in a u128. The new shares are part of that
+/// total, so `amount_to_claim`'s invariant holds, and the products are
+/// compared in 256 bits.
+pub(crate) fn stake_keeps_value(
+    staked_total: Uint128,
+    new_balance: Uint128,
+    sent: Uint128,
+    shares: Uint128,
+) -> bool {
+    let value = amount_to_claim(staked_total + shares, new_balance, shares);
+    value.full_mul(100u128) >= sent.full_mul(MIN_STAKE_VALUE_PERCENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +319,50 @@ mod tests {
         assert_eq!(amount_to_stake(Uint128::zero(), b, x), x);
         // floor(100 * 201 / 101) = 199
         assert_eq!(amount_to_claim(x, b + x, x), Uint128::new(199));
+    }
+
+    #[test]
+    fn test_stake_keeps_value_without_rewards() {
+        // a new pool, and a pool without rewards, always keep 100%.
+        let sent = Uint128::new(7);
+        assert!(stake_keeps_value(Uint128::zero(), sent, sent, sent));
+        let total = Uint128::new(1_000);
+        let shares = amount_to_stake(total, total, sent);
+        assert!(stake_keeps_value(total, total + sent, sent, shares));
+        // the largest values do not overflow.
+        let half = Uint128::new(u128::MAX / 2);
+        assert!(stake_keeps_value(half, half + half, half, half));
+    }
+
+    #[test]
+    fn test_stake_keeps_value_with_rewards() {
+        // 100 staked, 100 rewards (share price about 2).
+        let total = Uint128::new(100);
+        let balance = Uint128::new(200);
+        // 100 tokens mint 50 shares worth floor(50 * 301 / 151) = 99:
+        // exactly 99%, so it is accepted.
+        let sent = Uint128::new(100);
+        let shares = amount_to_stake(total, balance, sent);
+        assert_eq!(shares, Uint128::new(50));
+        assert!(stake_keeps_value(total, balance + sent, sent, shares));
+        // 3 tokens mint 1 share worth floor(1 * 204 / 102) = 2: a 33%
+        // loss, so it is rejected.
+        let sent = Uint128::new(3);
+        let shares = amount_to_stake(total, balance, sent);
+        assert_eq!(shares, Uint128::new(1));
+        assert!(!stake_keeps_value(total, balance + sent, sent, shares));
+    }
+
+    #[test]
+    fn test_stake_keeps_value_inflated_pool() {
+        // attacker stakes 1 and funds S. a victim deposit of S + 1
+        // mints 1 share worth about 2/3 of it, and is rejected.
+        let s = 1_000_000u128;
+        let total = Uint128::new(1);
+        let balance = Uint128::new(s + 1);
+        let sent = Uint128::new(s + 1);
+        let shares = amount_to_stake(total, balance, sent);
+        assert_eq!(shares, Uint128::new(1));
+        assert!(!stake_keeps_value(total, balance + sent, sent, shares));
     }
 }
