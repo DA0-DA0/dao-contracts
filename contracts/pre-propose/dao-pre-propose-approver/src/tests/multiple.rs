@@ -24,10 +24,12 @@ use dao_proposal_single as dps;
 use dao_testing::helpers::instantiate_with_cw4_groups_governance;
 use dao_voting::threshold::Threshold;
 use dao_voting::{
+    approval::ApprovalProposalStatus,
     deposit::{CheckedDepositInfo, DepositRefundPolicy, DepositToken, UncheckedDepositInfo},
     pre_propose::{PreProposeInfo, ProposalCreationPolicy},
     status::Status,
     threshold::PercentageThreshold,
+    veto::VetoConfig,
     voting::Vote,
 };
 
@@ -68,7 +70,8 @@ fn cw_pre_propose_base_proposal_multiple() -> Box<dyn Contract<Empty>> {
         dao_pre_propose_approval_multiple::contract::execute,
         dao_pre_propose_approval_multiple::contract::instantiate,
         dao_pre_propose_approval_multiple::contract::query,
-    );
+    )
+    .with_reply(dao_pre_propose_approval_multiple::contract::reply);
     Box::new(contract)
 }
 
@@ -86,7 +89,8 @@ fn pre_propose_approver_contract() -> Box<dyn Contract<Empty>> {
         crate::contract::execute,
         crate::contract::instantiate,
         crate::contract::query,
-    );
+    )
+    .with_reply(crate::contract::reply);
     Box::new(contract)
 }
 
@@ -143,6 +147,7 @@ fn get_proposal_module_approver_instantiate(
     _deposit_info: Option<UncheckedDepositInfo>,
     _open_proposal_submission: bool,
     pre_propose_approval_contract: String,
+    veto: Option<VetoConfig>,
 ) -> dps::msg::InstantiateMsg {
     let pre_propose_id = app.store_code(pre_propose_approver_contract());
 
@@ -168,7 +173,7 @@ fn get_proposal_module_approver_instantiate(
             },
         },
         close_proposal_on_execution_failure: false,
-        veto: None,
+        veto,
         delegation_module: None,
     }
 }
@@ -210,6 +215,15 @@ fn setup_default_test(
     app: &mut App,
     deposit_info: Option<UncheckedDepositInfo>,
     open_proposal_submission: bool,
+) -> DefaultTestSetup {
+    setup_test(app, deposit_info, open_proposal_submission, None)
+}
+
+fn setup_test(
+    app: &mut App,
+    deposit_info: Option<UncheckedDepositInfo>,
+    open_proposal_submission: bool,
+    approver_veto: Option<VetoConfig>,
 ) -> DefaultTestSetup {
     let dps_id = app.store_code(dao_proposal_single_contract());
     let dpm_id = app.store_code(dao_proposal_multiple_contract());
@@ -272,6 +286,7 @@ fn setup_default_test(
         deposit_info,
         open_proposal_submission,
         pre_propose.to_string(),
+        approver_veto,
     );
 
     let approver_core_addr = instantiate_with_cw4_groups_governance(
@@ -1915,4 +1930,369 @@ fn test_reset_approver() {
         )
         .unwrap();
     assert_eq!(approver, approver_core_addr);
+}
+
+fn get_approval_proposal(app: &App, pre_propose: Addr, id: u64) -> Proposal {
+    app.wrap()
+        .query_wasm_smart(
+            pre_propose,
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id },
+            },
+        )
+        .unwrap()
+}
+
+fn assert_approver_creation_policy_unchanged(
+    app: &App,
+    proposal_single_approver: Addr,
+    pre_propose_approver: Addr,
+) {
+    let policy: ProposalCreationPolicy = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single_approver,
+            &dps::msg::QueryMsg::ProposalCreationPolicy {},
+        )
+        .unwrap();
+    assert_eq!(
+        policy,
+        ProposalCreationPolicy::Module {
+            addr: pre_propose_approver
+        }
+    );
+}
+
+fn remove_dao_member(app: &mut App, core_addr: Addr, member: &str) {
+    let voting_module: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            core_addr.clone(),
+            &dao_interface::msg::QueryMsg::VotingModule {},
+        )
+        .unwrap();
+    let group: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            voting_module,
+            &dao_voting_cw4::msg::QueryMsg::GroupContract {},
+        )
+        .unwrap();
+    app.execute_contract(
+        core_addr,
+        group,
+        &cw4_group::msg::ExecuteMsg::UpdateMembers {
+            remove: vec![member.to_string()],
+            add: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    app.update_block(|block| block.height += 1);
+}
+
+#[test]
+fn test_vetoed_approval_proposal_rejects_without_opening_approver() {
+    let mut app = App::default();
+    // Keeps contract addresses in line with the approver address constant.
+    let _ = instantiate_cw20_base_default(&mut app);
+    let DefaultTestSetup {
+        core_addr: _,
+        proposal_multiple,
+        pre_propose,
+        approver_core_addr: _,
+        proposal_single_approver,
+        pre_propose_approver,
+    } = setup_test(
+        &mut app,
+        Some(UncheckedDepositInfo {
+            denom: DepositToken::Token {
+                denom: UncheckedDenom::Native("ujuno".to_string()),
+            },
+            amount: Uint128::new(10),
+            refund_policy: DepositRefundPolicy::Always,
+        }),
+        false,
+        Some(VetoConfig {
+            timelock_duration: cw_utils::Duration::Time(100),
+            vetoer: "vetoer".to_string(),
+            early_execute: false,
+            veto_before_passed: true,
+        }),
+    );
+
+    mint_natives(&mut app, "ekez", coins(10, "ujuno"));
+    let pre_propose_id =
+        make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &coins(10, "ujuno"));
+    let approver_proposal_id =
+        get_latest_single_proposal_id(&app, proposal_single_approver.clone());
+
+    // The approver DAO's vetoer vetoes the approval proposal.
+    app.execute_contract(
+        Addr::unchecked("vetoer"),
+        proposal_single_approver.clone(),
+        &dps::msg::ExecuteMsg::Veto {
+            proposal_id: approver_proposal_id,
+        },
+        &[],
+    )
+    .unwrap();
+
+    // The approver's pre-propose module is still in charge of proposal
+    // creation in the approver DAO.
+    assert_approver_creation_policy_unchanged(
+        &app,
+        proposal_single_approver.clone(),
+        pre_propose_approver,
+    );
+
+    // The pending proposal is rejected and the deposit is refunded.
+    let proposal = get_approval_proposal(&app, pre_propose.clone(), pre_propose_id);
+    assert_eq!(proposal.status, ApprovalProposalStatus::Rejected {});
+    assert_eq!(get_balance_native(&app, "ekez", "ujuno"), Uint128::new(10));
+    assert_eq!(
+        get_multiple_proposals(&app, proposal_multiple)
+            .proposals
+            .len(),
+        0
+    );
+
+    // New submissions still create approval proposals.
+    make_pre_proposal(&mut app, pre_propose, "ekez", &coins(10, "ujuno"));
+    assert_eq!(
+        get_latest_single_proposal_id(&app, proposal_single_approver),
+        approver_proposal_id + 1
+    );
+}
+
+#[test]
+fn test_approved_proposal_creation_failure_rejects_without_opening_approver() {
+    let mut app = App::default();
+    // Keeps contract addresses in line with the approver address constant.
+    let _ = instantiate_cw20_base_default(&mut app);
+    let DefaultTestSetup {
+        core_addr,
+        proposal_multiple,
+        pre_propose,
+        approver_core_addr: _,
+        proposal_single_approver,
+        pre_propose_approver,
+    } = setup_default_test(
+        &mut app,
+        Some(UncheckedDepositInfo {
+            denom: DepositToken::Token {
+                denom: UncheckedDenom::Native("ujuno".to_string()),
+            },
+            amount: Uint128::new(10),
+            refund_policy: DepositRefundPolicy::OnlyPassed,
+        }),
+        false,
+    );
+
+    // A member submits a proposal that votes for itself once created.
+    mint_natives(&mut app, "keze", coins(10, "ujuno"));
+    app.execute_contract(
+        Addr::unchecked("keze"),
+        pre_propose.clone(),
+        &ExecuteMsg::Propose {
+            msg: ProposeMessage::Propose {
+                title: "title".to_string(),
+                description: "description".to_string(),
+                choices: MultipleChoiceOptions {
+                    options: vec![
+                        MultipleChoiceOption {
+                            title: "A".to_string(),
+                            description: "A".to_string(),
+                            msgs: vec![],
+                        },
+                        MultipleChoiceOption {
+                            title: "B".to_string(),
+                            description: "B".to_string(),
+                            msgs: vec![],
+                        },
+                    ],
+                },
+                vote: Some(dao_voting::multiple_choice::MultipleChoiceAutoVote {
+                    vote: MultipleChoiceVote { option_id: 0 },
+                    rationale: None,
+                }),
+            },
+        },
+        &coins(10, "ujuno"),
+    )
+    .unwrap();
+    let approver_proposal_id =
+        get_latest_single_proposal_id(&app, proposal_single_approver.clone());
+    let pre_propose_id: u64 = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose_approver.clone(),
+            &ApproverQueryMsg::QueryExtension {
+                msg: ApproverQueryExt::PreProposeApprovalIdForApproverProposalId {
+                    id: approver_proposal_id,
+                },
+            },
+        )
+        .unwrap();
+
+    // The proposer stops being a member before the proposal is approved, so
+    // the automatic vote fails when the proposal is created.
+    remove_dao_member(&mut app, core_addr.clone(), "keze");
+
+    approve_proposal(
+        &mut app,
+        proposal_single_approver.clone(),
+        "ekez",
+        approver_proposal_id,
+    );
+
+    // The approver's pre-propose module is still in charge of proposal
+    // creation in the approver DAO.
+    assert_approver_creation_policy_unchanged(
+        &app,
+        proposal_single_approver.clone(),
+        pre_propose_approver,
+    );
+
+    // No proposal was created. The pending proposal is rejected, and the
+    // deposit follows the rejection rules (the DAO keeps it unless deposits
+    // are always refunded).
+    assert_eq!(
+        get_multiple_proposals(&app, proposal_multiple.clone())
+            .proposals
+            .len(),
+        0
+    );
+    let proposal = get_approval_proposal(&app, pre_propose.clone(), pre_propose_id);
+    assert_eq!(proposal.status, ApprovalProposalStatus::Rejected {});
+    assert_eq!(get_balance_native(&app, "keze", "ujuno"), Uint128::zero());
+    assert_eq!(
+        get_balance_native(&app, core_addr.as_str(), "ujuno"),
+        Uint128::new(10)
+    );
+    assert_eq!(
+        get_balance_native(&app, pre_propose.as_str(), "ujuno"),
+        Uint128::zero()
+    );
+
+    // The state saved for the predicted proposal ID was cleaned up.
+    let created: Option<u64> = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::CompletedProposalIdForCreatedProposalId { id: 1 },
+            },
+        )
+        .unwrap();
+    assert_eq!(created, None);
+    assert!(app
+        .wrap()
+        .query_wasm_smart::<DepositInfoResponse>(
+            pre_propose.clone(),
+            &QueryMsg::DepositInfo { proposal_id: 1 },
+        )
+        .is_err());
+
+    // A later submission is still approved and created normally.
+    mint_natives(&mut app, "ekez", coins(10, "ujuno"));
+    let next_pre_propose_id =
+        make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &coins(10, "ujuno"));
+    let next_approver_proposal_id =
+        get_latest_single_proposal_id(&app, proposal_single_approver.clone());
+    assert_eq!(next_approver_proposal_id, approver_proposal_id + 1);
+    approve_proposal(
+        &mut app,
+        proposal_single_approver,
+        "ekez",
+        next_approver_proposal_id,
+    );
+    assert_eq!(get_latest_multiple_proposal_id(&app, proposal_multiple), 1);
+    let proposal = get_approval_proposal(&app, pre_propose.clone(), next_pre_propose_id);
+    assert_eq!(
+        proposal.status,
+        ApprovalProposalStatus::Approved {
+            created_proposal_id: 1
+        }
+    );
+    let deposit = get_deposit_info(&app, pre_propose, 1);
+    assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
+}
+
+#[test]
+fn test_proposal_completed_hook_never_errors() {
+    let mut app = App::default();
+    // Keeps contract addresses in line with the approver address constant.
+    let _ = instantiate_cw20_base_default(&mut app);
+    let DefaultTestSetup {
+        core_addr: _,
+        proposal_multiple: _,
+        pre_propose,
+        approver_core_addr: _,
+        proposal_single_approver,
+        pre_propose_approver,
+    } = setup_default_test(&mut app, None, false);
+
+    let pre_propose_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    let approver_proposal_id =
+        get_latest_single_proposal_id(&app, proposal_single_approver.clone());
+    approve_proposal(
+        &mut app,
+        proposal_single_approver.clone(),
+        "ekez",
+        approver_proposal_id,
+    );
+
+    // A status the hook does not act on is ignored.
+    let res = app
+        .execute_contract(
+            proposal_single_approver.clone(),
+            pre_propose_approver.clone(),
+            &ApproverExecuteMsg::ProposalCompletedHook {
+                proposal_id: approver_proposal_id,
+                new_status: Status::Open,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res.has_event(&cosmwasm_std::Event::new("wasm").add_attribute("ignored_status", "open"))
+    );
+
+    // A proposal this module did not create is ignored.
+    app.execute_contract(
+        proposal_single_approver.clone(),
+        pre_propose_approver.clone(),
+        &ApproverExecuteMsg::ProposalCompletedHook {
+            proposal_id: 99,
+            new_status: Status::Executed,
+        },
+        &[],
+    )
+    .unwrap();
+
+    // If the approval contract refuses the approve message (here because the
+    // approval proposal was already approved), the hook still succeeds.
+    let res = app
+        .execute_contract(
+            proposal_single_approver,
+            pre_propose_approver,
+            &ApproverExecuteMsg::ProposalCompletedHook {
+                proposal_id: approver_proposal_id,
+                new_status: Status::Executed,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(res.has_event(
+        &cosmwasm_std::Event::new("wasm").add_attribute("method", "approval_message_failed")
+    ));
+
+    let proposal = get_approval_proposal(&app, pre_propose, pre_propose_id);
+    assert_eq!(
+        proposal.status,
+        ApprovalProposalStatus::Approved {
+            created_proposal_id: 1
+        }
+    );
 }

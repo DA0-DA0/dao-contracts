@@ -97,7 +97,8 @@ pub fn dao_pre_propose_approver_contract() -> Box<dyn Contract<Empty>> {
         dao_pre_propose_approver::contract::instantiate,
         dao_pre_propose_approver::contract::query,
     )
-    .with_migrate(dao_pre_propose_approver::contract::migrate);
+    .with_migrate(dao_pre_propose_approver::contract::migrate)
+    .with_reply(dao_pre_propose_approver::contract::reply);
     Box::new(contract)
 }
 
@@ -127,7 +128,8 @@ pub fn dao_pre_propose_approval_single_contract() -> Box<dyn Contract<Empty>> {
         dao_pre_propose_approval_single::contract::instantiate,
         dao_pre_propose_approval_single::contract::query,
     )
-    .with_migrate(dao_pre_propose_approval_single::contract::migrate);
+    .with_migrate(dao_pre_propose_approval_single::contract::migrate)
+    .with_reply(dao_pre_propose_approval_single::contract::reply);
     Box::new(contract)
 }
 

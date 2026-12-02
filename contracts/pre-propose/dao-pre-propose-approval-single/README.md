@@ -47,6 +47,14 @@ immediately, whereas a rejected proposal is simply discarded.
 
 The `approver` may also register a `ProposalSubmitHook`, which fires every time a proposal is submitted to the `dao-pre-propose-approval-single` contract.
 
+If creating the proposal fails when it is approved (for example because the
+proposer asked for an automatic vote but no longer has voting power, or the DAO
+is inactive), the approval itself still succeeds. The proposal is marked
+`Rejected`, a `proposal_creation_failed` attribute records the error, and the
+deposit is handled the same way as for a rejected proposal. Proposals that are
+too large, or that include a vote from an address with no voting power, are
+refused when they are submitted.
+
 ## Deposit Logic
 
 It may accept either native ([bank

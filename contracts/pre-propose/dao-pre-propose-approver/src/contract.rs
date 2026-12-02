@@ -1,8 +1,8 @@
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
-    to_json_binary, Binary, CosmosMsg, Deps, DepsMut, Empty, Env, MessageInfo, Response, StdResult,
-    WasmMsg,
+    to_json_binary, Binary, CosmosMsg, Deps, DepsMut, Empty, Env, MessageInfo, Reply, Response,
+    StdResult, SubMsg, SubMsgResult, WasmMsg,
 };
 use cw2::set_contract_version;
 
@@ -164,15 +164,29 @@ pub fn execute_proposal_completed(
         return Err(PreProposeError::NotModule {});
     }
 
-    // Get approval pre-propose id
-    let pre_propose_id = PROPOSAL_ID_TO_PRE_PROPOSE_ID.load(deps.storage, proposal_id)?;
+    // This hook must never error: the proposal module treats an error from
+    // this hook as a broken pre-propose module and opens proposal creation to
+    // anyone, which would expose the approver DAO and stop all future
+    // approval proposals (they set a proposer, which is not allowed when
+    // anyone can propose). Anything we do not act on is a no-op.
+    let response = Response::default()
+        .add_attribute("method", "execute_proposal_completed_hook")
+        .add_attribute("proposal", proposal_id.to_string());
+
+    // Get approval pre-propose id. Proposals that were not created by this
+    // module (for example before it was installed) have none.
+    let Some(pre_propose_id) = PROPOSAL_ID_TO_PRE_PROPOSE_ID.may_load(deps.storage, proposal_id)?
+    else {
+        return Ok(response.add_attribute("ignored_proposal", proposal_id.to_string()));
+    };
 
     // Get approval contract address
     let approval_contract = PRE_PROPOSE_APPROVAL_CONTRACT.load(deps.storage)?;
 
-    // On completion send rejection or approval message
+    // On completion send rejection or approval message. A vetoed approval
+    // proposal is treated the same as a closed one.
     let msg = match new_status {
-        Status::Closed => Some(WasmMsg::Execute {
+        Status::Closed | Status::Vetoed => Some(WasmMsg::Execute {
             contract_addr: approval_contract.into_string(),
             msg: to_json_binary(&PreProposeApprovalExecuteMsg::Extension {
                 msg: ApprovalExecuteExt::Reject { id: pre_propose_id },
@@ -189,13 +203,27 @@ pub fn execute_proposal_completed(
         _ => None,
     };
 
-    // If Status is not Executed or Closed, throw error
     match msg {
-        Some(msg) => Ok(Response::default()
-            .add_message(msg)
-            .add_attribute("method", "execute_proposal_completed_hook")
-            .add_attribute("proposal", proposal_id.to_string())),
-        None => Err(PreProposeError::NotCompleted { status: new_status }),
+        // The approval contract can refuse the message, for example if this
+        // module is no longer its approver after `ResetApprover`. Catch that
+        // in `reply` so the hook still succeeds. The approval proposal then
+        // stays pending for its current approver to resolve.
+        Some(msg) => Ok(response.add_submessage(SubMsg::reply_on_error(msg, proposal_id))),
+        None => Ok(response.add_attribute("ignored_status", new_status.to_string())),
+    }
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn reply(_deps: DepsMut, _env: Env, msg: Reply) -> Result<Response, PreProposeError> {
+    // The only submessage sent with a reply is the approve or reject message
+    // in `execute_proposal_completed`, sent with `reply_on_error` and the
+    // approver proposal ID as the reply ID.
+    match msg.result {
+        SubMsgResult::Err(error) => Ok(Response::default()
+            .add_attribute("method", "approval_message_failed")
+            .add_attribute("proposal", msg.id.to_string())
+            .add_attribute("error", error)),
+        SubMsgResult::Ok(_) => Err(PreProposeError::UnknownReplyID {}),
     }
 }
 

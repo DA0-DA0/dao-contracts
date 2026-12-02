@@ -3250,3 +3250,738 @@ fn test_migrate_from_v241_with_policy_update() {
         .unwrap();
     assert_eq!(proposal.proposal.status, dv_v241::status::Status::Executed);
 }
+
+fn propose_with(
+    app: &mut App,
+    pre_propose: Addr,
+    proposer: &str,
+    description: String,
+    vote: Option<SingleChoiceAutoVote>,
+    funds: &[Coin],
+) -> cw_multi_test::error::AnyResult<cw_multi_test::AppResponse> {
+    app.execute_contract(
+        Addr::unchecked(proposer),
+        pre_propose,
+        &ExecuteMsg::Propose {
+            msg: ProposeMessage::Propose {
+                title: "title".to_string(),
+                description,
+                msgs: vec![],
+                vote,
+            },
+        },
+        funds,
+    )
+}
+
+fn remove_dao_member(app: &mut App, core_addr: Addr, member: &str) {
+    let voting_module: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            core_addr.clone(),
+            &dao_interface::msg::QueryMsg::VotingModule {},
+        )
+        .unwrap();
+    let group: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            voting_module,
+            &dao_voting_cw4::msg::QueryMsg::GroupContract {},
+        )
+        .unwrap();
+    app.execute_contract(
+        core_addr,
+        group,
+        &cw4_group::msg::ExecuteMsg::UpdateMembers {
+            remove: vec![member.to_string()],
+            add: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    app.update_block(|block| block.height += 1);
+}
+
+#[test]
+fn test_propose_with_vote_requires_voting_power() {
+    let mut app = App::default();
+    let DefaultTestSetup { pre_propose, .. } = setup_default_test(&mut app, None, true);
+
+    let yes = Some(SingleChoiceAutoVote {
+        vote: Vote::Yes,
+        rationale: None,
+    });
+
+    // An address without voting power cannot attach a vote, since the
+    // proposal module would refuse it when the proposal is approved.
+    let err: PreProposeError = propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "nonmember",
+        "d".to_string(),
+        yes.clone(),
+        &[],
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert!(err.to_string().contains("no voting power"), "{err}");
+
+    // Without a vote it can still propose, and members can still vote.
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "nonmember",
+        "d".to_string(),
+        None,
+        &[],
+    )
+    .unwrap();
+    propose_with(&mut app, pre_propose, "ekez", "d".to_string(), yes, &[]).unwrap();
+}
+
+#[test]
+fn test_propose_too_large() {
+    let mut app = App::default();
+    let DefaultTestSetup { pre_propose, .. } = setup_default_test(&mut app, None, false);
+
+    let err: PreProposeError = propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "a".repeat(dao_voting::proposal::MAX_PROPOSAL_SIZE as usize),
+        None,
+        &[],
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert!(err.to_string().contains("proposal is too large"), "{err}");
+
+    // The automatic vote is stored apart from the proposal, so a long
+    // rationale does not count towards the size limit.
+    propose_with(
+        &mut app,
+        pre_propose,
+        "ekez",
+        "a".repeat(dao_voting::proposal::MAX_PROPOSAL_SIZE as usize - 2_000),
+        Some(SingleChoiceAutoVote {
+            vote: Vote::Yes,
+            rationale: Some("r".repeat(5_000)),
+        }),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_approve_with_failed_proposal_creation_rejects() {
+    let mut app = App::default();
+    let DefaultTestSetup {
+        core_addr,
+        proposal_single,
+        pre_propose,
+    } = setup_default_test(
+        &mut app,
+        Some(UncheckedDepositInfo {
+            denom: DepositToken::Token {
+                denom: UncheckedDenom::Native("ujuno".to_string()),
+            },
+            amount: Uint128::new(10),
+            refund_policy: DepositRefundPolicy::Always,
+        }),
+        false,
+    );
+
+    mint_natives(&mut app, "keze", coins(10, "ujuno"));
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "keze",
+        "d".to_string(),
+        Some(SingleChoiceAutoVote {
+            vote: Vote::Yes,
+            rationale: None,
+        }),
+        &coins(10, "ujuno"),
+    )
+    .unwrap();
+
+    // The proposer loses their voting power before approval, so the
+    // automatic vote fails when the proposal is created.
+    remove_dao_member(&mut app, core_addr, "keze");
+
+    // Approving does not fail. The proposal is rejected instead and the
+    // deposit is handled like a rejection.
+    let res = app
+        .execute_contract(
+            Addr::unchecked("approver"),
+            pre_propose.clone(),
+            &ExecuteMsg::Extension {
+                msg: ExecuteExt::Approve { id: 1 },
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(res.has_event(
+        &cosmwasm_std::Event::new("wasm").add_attribute("method", "proposal_creation_failed")
+    ));
+
+    let proposal: Proposal = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id: 1 },
+            },
+        )
+        .unwrap();
+    assert_eq!(proposal.status, ApprovalProposalStatus::Rejected {});
+    assert_eq!(get_balance_native(&app, "keze", "ujuno"), Uint128::new(10));
+
+    let proposals: dps::query::ProposalListResponse = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single.clone(),
+            &dps::msg::QueryMsg::ListProposals {
+                start_after: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(proposals.proposals.len(), 0);
+    let created: Option<u64> = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::CompletedProposalIdForCreatedProposalId { id: 1 },
+            },
+        )
+        .unwrap();
+    assert_eq!(created, None);
+    assert!(app
+        .wrap()
+        .query_wasm_smart::<DepositInfoResponse>(
+            pre_propose.clone(),
+            &QueryMsg::DepositInfo { proposal_id: 1 },
+        )
+        .is_err());
+
+    // The pending proposal is resolved and cannot be approved again.
+    let err: PreProposeError = app
+        .execute_contract(
+            Addr::unchecked("approver"),
+            pre_propose.clone(),
+            &ExecuteMsg::Extension {
+                msg: ExecuteExt::Approve { id: 1 },
+            },
+            &[],
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert_eq!(err, PreProposeError::ProposalNotFound {});
+
+    // The next approved proposal takes the unused proposal ID.
+    mint_natives(&mut app, "ekez", coins(10, "ujuno"));
+    let id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &coins(10, "ujuno"));
+    let created_id = approve_proposal(&mut app, pre_propose.clone(), "approver", id);
+    assert_eq!(created_id, 1);
+    let deposit = get_deposit_info(&app, pre_propose, 1);
+    assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
+}
+
+fn set_version_v260(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.6.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+fn set_version_v2_99(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.99.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+/// Stores code that only sets the stored contract version when migrated to,
+/// to make a deployed contract look like an older or newer release.
+fn store_version_setter(
+    app: &mut App,
+    migrate: fn(
+        cosmwasm_std::DepsMut,
+        cosmwasm_std::Env,
+        cosmwasm_std::Empty,
+    ) -> cosmwasm_std::StdResult<cosmwasm_std::Response>,
+) -> u64 {
+    app.store_code(Box::new(
+        cw_multi_test::ContractWrapper::new(execute, instantiate, query).with_migrate(migrate),
+    ))
+}
+
+#[test]
+fn test_migrate_from_compatible() {
+    let mut app = App::default();
+    let DefaultTestSetup {
+        core_addr,
+        pre_propose,
+        ..
+    } = setup_default_test(&mut app, None, false);
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v260_code_id = store_version_setter(&mut app, set_version_v260);
+    let v2_99_code_id = store_version_setter(&mut app, set_version_v2_99);
+    let approval_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+
+    // Make the deployed contract look like a v2.6.0 release, the first with
+    // the current proposal layout, then migrate it to the latest code.
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v260_code_id,
+    )
+    .unwrap();
+    assert_eq!(get_info(&app, pre_propose.clone()).info.version, "2.6.0");
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+    let info = get_info(&app, pre_propose.clone()).info;
+    assert_eq!(info.contract, CONTRACT_NAME);
+    assert_eq!(info.version, CONTRACT_VERSION);
+
+    // The state is kept: the pending proposal and the approver are unchanged.
+    let proposal: Proposal = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id: approval_id },
+            },
+        )
+        .unwrap();
+    assert_eq!(proposal.status, ApprovalProposalStatus::Pending {});
+    let approver: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Approver {},
+            },
+        )
+        .unwrap();
+    assert_eq!(approver, Addr::unchecked("approver"));
+
+    // A downgrade is refused.
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v2_99_code_id,
+    )
+    .unwrap();
+    let err: PreProposeError = app
+        .migrate_contract(
+            core_addr,
+            pre_propose,
+            &MigrateMsg::FromCompatible {},
+            latest_code_id,
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert!(
+        matches!(err, PreProposeError::CannotMigrateVersion { .. }),
+        "{err}"
+    );
+}
+
+/// A proposal as stored before v2.6.0, without the `approver` field.
+#[cosmwasm_schema::cw_serde]
+struct ProposalV250 {
+    status: ApprovalProposalStatus,
+    approval_id: u64,
+    proposer: Addr,
+    msg: dao_voting::proposal::SingleChoiceProposeMsg,
+    deposit: Option<CheckedDepositInfo>,
+}
+
+/// Makes a deployed contract look like a v2.5.0 release: rewrites its
+/// proposals in the layout from before v2.6.0 and sets the version.
+fn rewrite_as_v250(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    use crate::state::{COMPLETED_PROPOSALS, PENDING_PROPOSALS};
+    use cw_storage_plus::Map;
+
+    for (proposals, old) in [
+        (
+            PENDING_PROPOSALS,
+            Map::<u64, ProposalV250>::new("pending_proposals"),
+        ),
+        (
+            COMPLETED_PROPOSALS,
+            Map::<u64, ProposalV250>::new("completed_proposals"),
+        ),
+    ] {
+        let all = proposals
+            .range(deps.storage, None, None, cosmwasm_std::Order::Ascending)
+            .collect::<cosmwasm_std::StdResult<Vec<_>>>()?;
+        for (id, p) in all {
+            old.save(
+                deps.storage,
+                id,
+                &ProposalV250 {
+                    status: p.status,
+                    approval_id: p.approval_id,
+                    proposer: p.proposer,
+                    msg: p.msg,
+                    deposit: p.deposit,
+                },
+            )?;
+        }
+    }
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.5.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+#[test]
+fn test_migrate_from_compatible_v250_adds_approver() {
+    let mut app = App::default();
+    let DefaultTestSetup {
+        core_addr,
+        proposal_single,
+        pre_propose,
+    } = setup_default_test(&mut app, None, false);
+
+    let pending_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    let rejected_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    reject_proposal(&mut app, pre_propose.clone(), "approver", rejected_id);
+
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v250_code_id = store_version_setter(&mut app, rewrite_as_v250);
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+
+    // The old layout cannot be read as current proposals.
+    assert!(app
+        .wrap()
+        .query_wasm_smart::<Proposal>(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id: pending_id },
+            },
+        )
+        .is_err());
+
+    app.migrate_contract(
+        core_addr,
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+    assert_eq!(
+        get_info(&app, pre_propose.clone()).info.version,
+        CONTRACT_VERSION
+    );
+
+    // Both proposals now load, with the approver filled in.
+    for (id, status) in [
+        (pending_id, ApprovalProposalStatus::Pending {}),
+        (rejected_id, ApprovalProposalStatus::Rejected {}),
+    ] {
+        let proposal: Proposal = app
+            .wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap();
+        assert_eq!(proposal.status, status);
+        assert_eq!(proposal.approver, Addr::unchecked("approver"));
+        assert_eq!(proposal.proposer, Addr::unchecked("ekez"));
+    }
+
+    // The pending proposal can still be approved.
+    let created_id = approve_proposal(&mut app, pre_propose, "approver", pending_id);
+    let created: dps::query::ProposalResponse = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single,
+            &dps::msg::QueryMsg::Proposal {
+                proposal_id: created_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.proposal.status, Status::Open);
+}
+
+#[test]
+fn test_migrate_from_compatible_v250_keeps_deposits_and_votes() {
+    let mut app = App::default();
+    let cw20 = instantiate_cw20_base_default(&mut app);
+    let native_deposit = |refund_policy| UncheckedDepositInfo {
+        denom: DepositToken::Token {
+            denom: UncheckedDenom::Native("ujuno".to_string()),
+        },
+        amount: Uint128::new(4),
+        refund_policy,
+    };
+    let DefaultTestSetup {
+        core_addr,
+        proposal_single,
+        pre_propose,
+    } = setup_default_test(
+        &mut app,
+        Some(native_deposit(DepositRefundPolicy::Never)),
+        false,
+    );
+    let policy = PreProposeSubmissionPolicy::Specific {
+        dao_members: true,
+        allowlist: vec![],
+        denylist: vec![],
+    };
+    let auto_vote = |vote, rationale: &str| {
+        Some(SingleChoiceAutoVote {
+            vote,
+            rationale: Some(rationale.to_string()),
+        })
+    };
+    // Approves and returns the created proposal ID from the stored status.
+    // The auto-vote adds events after the approval, so read the status
+    // rather than the last event.
+    let approve = |app: &mut App, id: u64| -> u64 {
+        app.execute_contract(
+            Addr::unchecked("approver"),
+            pre_propose.clone(),
+            &ExecuteMsg::Extension {
+                msg: ExecuteExt::Approve { id },
+            },
+            &[],
+        )
+        .unwrap();
+        let proposal: Proposal = app
+            .wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap();
+        match proposal.status {
+            ApprovalProposalStatus::Approved {
+                created_proposal_id,
+            } => created_proposal_id,
+            status => panic!("expected approved, got {status:?}"),
+        }
+    };
+    mint_natives(&mut app, "ekez", coins(8, "ujuno"));
+
+    // Rejected, with a native deposit the DAO keeps and an abstain vote.
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "rejected".to_string(),
+        auto_vote(Vote::Abstain, "unsure"),
+        &coins(4, "ujuno"),
+    )
+    .unwrap();
+    reject_proposal(&mut app, pre_propose.clone(), "approver", 1);
+
+    // Pending, with an always refunded native deposit and a yes vote.
+    update_config(
+        &mut app,
+        pre_propose.clone(),
+        core_addr.as_str(),
+        Some(native_deposit(DepositRefundPolicy::Always)),
+        policy.clone(),
+    );
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "pending".to_string(),
+        auto_vote(Vote::Yes, "ship it"),
+        &coins(4, "ujuno"),
+    )
+    .unwrap();
+
+    // Approved, with a cw20 deposit refunded only if passed and a no vote.
+    update_config(
+        &mut app,
+        pre_propose.clone(),
+        core_addr.as_str(),
+        Some(UncheckedDepositInfo {
+            denom: DepositToken::Token {
+                denom: UncheckedDenom::Cw20(cw20.to_string()),
+            },
+            amount: Uint128::new(5),
+            refund_policy: DepositRefundPolicy::OnlyPassed,
+        }),
+        policy,
+    );
+    increase_allowance(&mut app, "ekez", &pre_propose, cw20, Uint128::new(5));
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "approved".to_string(),
+        auto_vote(Vote::No, "not yet"),
+        &[],
+    )
+    .unwrap();
+    let approved_created_id = approve(&mut app, 3);
+
+    let query_proposal = |app: &App, id: u64| -> Proposal {
+        app.wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap()
+    };
+    let before: Vec<Proposal> = (1..=3).map(|id| query_proposal(&app, id)).collect();
+    assert_eq!(before[0].status, ApprovalProposalStatus::Rejected {});
+    assert_eq!(before[1].status, ApprovalProposalStatus::Pending {});
+    assert_eq!(
+        before[2].status,
+        ApprovalProposalStatus::Approved {
+            created_proposal_id: approved_created_id
+        }
+    );
+
+    // Rewrite everything in the v2.5.0 layout, then migrate to the latest
+    // code.
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v250_code_id = store_version_setter(&mut app, rewrite_as_v250);
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+    app.migrate_contract(
+        core_addr,
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+
+    // Every field round-trips exactly: status (including the created
+    // proposal ID), proposer, approver, deposit denom, amount and refund
+    // policy, and the auto-vote with its rationale.
+    let after: Vec<Proposal> = (1..=3).map(|id| query_proposal(&app, id)).collect();
+    assert_eq!(after, before);
+    assert_eq!(
+        after[2].deposit.as_ref().unwrap().refund_policy,
+        DepositRefundPolicy::OnlyPassed
+    );
+    assert!(matches!(
+        after[2].deposit.as_ref().unwrap().denom,
+        cw_denom::CheckedDenom::Cw20(_)
+    ));
+    assert_eq!(
+        after[1].msg.vote,
+        auto_vote(Vote::Yes, "ship it"),
+        "pending auto-vote"
+    );
+
+    // The migrated pending proposal is still approved and created, with its
+    // deposit snapshot under the created proposal ID.
+    let created_id = approve(&mut app, 2);
+    let created: dps::query::ProposalResponse = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single,
+            &dps::msg::QueryMsg::Proposal {
+                proposal_id: created_id,
+            },
+        )
+        .unwrap();
+    // The migrated yes auto-vote is cast: ekez holds 9 of 17 votes, so the
+    // proposal passes right away.
+    assert_eq!(created.proposal.status, Status::Passed);
+    assert_eq!(created.proposal.votes.yes, Uint128::new(9));
+    assert_eq!(created.proposal.proposer, Addr::unchecked("ekez"));
+    let deposit = get_deposit_info(&app, pre_propose, created_id);
+    assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
+    assert_eq!(deposit.deposit_info, after[1].deposit);
+}
+
+#[test]
+fn test_reply_only_handles_failed_proposal_creation() {
+    use crate::state::COMPLETED_PROPOSALS;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env};
+    use cosmwasm_std::{Reply, SubMsgResponse, SubMsgResult};
+
+    let mut deps = mock_dependencies();
+    let failed = |id| Reply {
+        id,
+        result: SubMsgResult::Err("boom".to_string()),
+    };
+
+    // A successful reply is never requested.
+    let err = reply(
+        deps.as_mut(),
+        mock_env(),
+        Reply {
+            id: 1,
+            result: SubMsgResult::Ok(SubMsgResponse {
+                events: vec![],
+                data: None,
+            }),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // An ID with no completed proposal.
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // A completed proposal that was not approved.
+    let proposal = Proposal {
+        status: ApprovalProposalStatus::Rejected {},
+        approval_id: 1,
+        approver: Addr::unchecked("approver"),
+        proposer: Addr::unchecked("ekez"),
+        msg: dao_voting::proposal::SingleChoiceProposeMsg {
+            title: "t".to_string(),
+            description: "d".to_string(),
+            msgs: vec![],
+            proposer: None,
+            vote: None,
+        },
+        deposit: None,
+    };
+    COMPLETED_PROPOSALS
+        .save(deps.as_mut().storage, 1, &proposal)
+        .unwrap();
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+}
