@@ -3079,3 +3079,56 @@ fn test_migrate_from_compatible() {
         "{err}"
     );
 }
+
+#[test]
+fn test_reply_only_handles_failed_proposal_creation() {
+    use crate::state::COMPLETED_PROPOSALS;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env};
+    use cosmwasm_std::{Reply, SubMsgResponse, SubMsgResult};
+
+    let mut deps = mock_dependencies();
+    let failed = |id| Reply {
+        id,
+        result: SubMsgResult::Err("boom".to_string()),
+    };
+
+    // A successful reply is never requested.
+    let err = reply(
+        deps.as_mut(),
+        mock_env(),
+        Reply {
+            id: 1,
+            result: SubMsgResult::Ok(SubMsgResponse {
+                events: vec![],
+                data: None,
+            }),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // An ID with no completed proposal.
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // A completed proposal that was not approved.
+    let proposal = Proposal {
+        status: ApprovalProposalStatus::Rejected {},
+        approval_id: 1,
+        approver: Addr::unchecked("approver"),
+        proposer: Addr::unchecked("ekez"),
+        msg: dao_voting::proposal::MultipleChoiceProposeMsg {
+            title: "t".to_string(),
+            description: "d".to_string(),
+            choices: MultipleChoiceOptions { options: vec![] },
+            proposer: None,
+            vote: None,
+        },
+        deposit: None,
+    };
+    COMPLETED_PROPOSALS
+        .save(deps.as_mut().storage, 1, &proposal)
+        .unwrap();
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+}

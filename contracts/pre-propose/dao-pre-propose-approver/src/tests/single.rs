@@ -2306,3 +2306,24 @@ fn test_migrate_from_compatible() {
         "{err}"
     );
 }
+
+#[test]
+fn test_reply_only_handles_failed_messages() {
+    use cosmwasm_std::testing::{mock_dependencies, mock_env};
+    use cosmwasm_std::{Reply, SubMsgResponse, SubMsgResult};
+
+    let mut deps = mock_dependencies();
+    let err = crate::contract::reply(
+        deps.as_mut(),
+        mock_env(),
+        Reply {
+            id: 1,
+            result: SubMsgResult::Ok(SubMsgResponse {
+                events: vec![],
+                data: None,
+            }),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+}

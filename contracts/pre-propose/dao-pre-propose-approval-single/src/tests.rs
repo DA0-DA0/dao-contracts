@@ -3734,3 +3734,254 @@ fn test_migrate_from_compatible_v250_adds_approver() {
         .unwrap();
     assert_eq!(created.proposal.status, Status::Open);
 }
+
+#[test]
+fn test_migrate_from_compatible_v250_keeps_deposits_and_votes() {
+    let mut app = App::default();
+    let cw20 = instantiate_cw20_base_default(&mut app);
+    let native_deposit = |refund_policy| UncheckedDepositInfo {
+        denom: DepositToken::Token {
+            denom: UncheckedDenom::Native("ujuno".to_string()),
+        },
+        amount: Uint128::new(4),
+        refund_policy,
+    };
+    let DefaultTestSetup {
+        core_addr,
+        proposal_single,
+        pre_propose,
+    } = setup_default_test(
+        &mut app,
+        Some(native_deposit(DepositRefundPolicy::Never)),
+        false,
+    );
+    let policy = PreProposeSubmissionPolicy::Specific {
+        dao_members: true,
+        allowlist: vec![],
+        denylist: vec![],
+    };
+    let auto_vote = |vote, rationale: &str| {
+        Some(SingleChoiceAutoVote {
+            vote,
+            rationale: Some(rationale.to_string()),
+        })
+    };
+    // Approves and returns the created proposal ID from the stored status.
+    // The auto-vote adds events after the approval, so read the status
+    // rather than the last event.
+    let approve = |app: &mut App, id: u64| -> u64 {
+        app.execute_contract(
+            Addr::unchecked("approver"),
+            pre_propose.clone(),
+            &ExecuteMsg::Extension {
+                msg: ExecuteExt::Approve { id },
+            },
+            &[],
+        )
+        .unwrap();
+        let proposal: Proposal = app
+            .wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap();
+        match proposal.status {
+            ApprovalProposalStatus::Approved {
+                created_proposal_id,
+            } => created_proposal_id,
+            status => panic!("expected approved, got {status:?}"),
+        }
+    };
+    mint_natives(&mut app, "ekez", coins(8, "ujuno"));
+
+    // Rejected, with a native deposit the DAO keeps and an abstain vote.
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "rejected".to_string(),
+        auto_vote(Vote::Abstain, "unsure"),
+        &coins(4, "ujuno"),
+    )
+    .unwrap();
+    reject_proposal(&mut app, pre_propose.clone(), "approver", 1);
+
+    // Pending, with an always refunded native deposit and a yes vote.
+    update_config(
+        &mut app,
+        pre_propose.clone(),
+        core_addr.as_str(),
+        Some(native_deposit(DepositRefundPolicy::Always)),
+        policy.clone(),
+    );
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "pending".to_string(),
+        auto_vote(Vote::Yes, "ship it"),
+        &coins(4, "ujuno"),
+    )
+    .unwrap();
+
+    // Approved, with a cw20 deposit refunded only if passed and a no vote.
+    update_config(
+        &mut app,
+        pre_propose.clone(),
+        core_addr.as_str(),
+        Some(UncheckedDepositInfo {
+            denom: DepositToken::Token {
+                denom: UncheckedDenom::Cw20(cw20.to_string()),
+            },
+            amount: Uint128::new(5),
+            refund_policy: DepositRefundPolicy::OnlyPassed,
+        }),
+        policy,
+    );
+    increase_allowance(&mut app, "ekez", &pre_propose, cw20, Uint128::new(5));
+    propose_with(
+        &mut app,
+        pre_propose.clone(),
+        "ekez",
+        "approved".to_string(),
+        auto_vote(Vote::No, "not yet"),
+        &[],
+    )
+    .unwrap();
+    let approved_created_id = approve(&mut app, 3);
+
+    let query_proposal = |app: &App, id: u64| -> Proposal {
+        app.wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap()
+    };
+    let before: Vec<Proposal> = (1..=3).map(|id| query_proposal(&app, id)).collect();
+    assert_eq!(before[0].status, ApprovalProposalStatus::Rejected {});
+    assert_eq!(before[1].status, ApprovalProposalStatus::Pending {});
+    assert_eq!(
+        before[2].status,
+        ApprovalProposalStatus::Approved {
+            created_proposal_id: approved_created_id
+        }
+    );
+
+    // Rewrite everything in the v2.5.0 layout, then migrate to the latest
+    // code.
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v250_code_id = store_version_setter(&mut app, rewrite_as_v250);
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+    app.migrate_contract(
+        core_addr,
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+
+    // Every field round-trips exactly: status (including the created
+    // proposal ID), proposer, approver, deposit denom, amount and refund
+    // policy, and the auto-vote with its rationale.
+    let after: Vec<Proposal> = (1..=3).map(|id| query_proposal(&app, id)).collect();
+    assert_eq!(after, before);
+    assert_eq!(
+        after[2].deposit.as_ref().unwrap().refund_policy,
+        DepositRefundPolicy::OnlyPassed
+    );
+    assert!(matches!(
+        after[2].deposit.as_ref().unwrap().denom,
+        cw_denom::CheckedDenom::Cw20(_)
+    ));
+    assert_eq!(
+        after[1].msg.vote,
+        auto_vote(Vote::Yes, "ship it"),
+        "pending auto-vote"
+    );
+
+    // The migrated pending proposal is still approved and created, with its
+    // deposit snapshot under the created proposal ID.
+    let created_id = approve(&mut app, 2);
+    let created: dps::query::ProposalResponse = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single,
+            &dps::msg::QueryMsg::Proposal {
+                proposal_id: created_id,
+            },
+        )
+        .unwrap();
+    // The migrated yes auto-vote is cast: ekez holds 9 of 17 votes, so the
+    // proposal passes right away.
+    assert_eq!(created.proposal.status, Status::Passed);
+    assert_eq!(created.proposal.votes.yes, Uint128::new(9));
+    assert_eq!(created.proposal.proposer, Addr::unchecked("ekez"));
+    let deposit = get_deposit_info(&app, pre_propose, created_id);
+    assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
+    assert_eq!(deposit.deposit_info, after[1].deposit);
+}
+
+#[test]
+fn test_reply_only_handles_failed_proposal_creation() {
+    use crate::state::COMPLETED_PROPOSALS;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env};
+    use cosmwasm_std::{Reply, SubMsgResponse, SubMsgResult};
+
+    let mut deps = mock_dependencies();
+    let failed = |id| Reply {
+        id,
+        result: SubMsgResult::Err("boom".to_string()),
+    };
+
+    // A successful reply is never requested.
+    let err = reply(
+        deps.as_mut(),
+        mock_env(),
+        Reply {
+            id: 1,
+            result: SubMsgResult::Ok(SubMsgResponse {
+                events: vec![],
+                data: None,
+            }),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // An ID with no completed proposal.
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+
+    // A completed proposal that was not approved.
+    let proposal = Proposal {
+        status: ApprovalProposalStatus::Rejected {},
+        approval_id: 1,
+        approver: Addr::unchecked("approver"),
+        proposer: Addr::unchecked("ekez"),
+        msg: dao_voting::proposal::SingleChoiceProposeMsg {
+            title: "t".to_string(),
+            description: "d".to_string(),
+            msgs: vec![],
+            proposer: None,
+            vote: None,
+        },
+        deposit: None,
+    };
+    COMPLETED_PROPOSALS
+        .save(deps.as_mut().storage, 1, &proposal)
+        .unwrap();
+    let err = reply(deps.as_mut(), mock_env(), failed(1)).unwrap_err();
+    assert_eq!(err, PreProposeError::UnknownReplyID {});
+}
