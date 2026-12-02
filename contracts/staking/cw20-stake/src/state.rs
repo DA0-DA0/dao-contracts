@@ -1,5 +1,5 @@
 use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, Uint128};
+use cosmwasm_std::{Addr, StdResult, Storage, Uint128};
 use cw_controllers::Claims;
 use cw_hooks::Hooks;
 use cw_storage_plus::{Item, SnapshotItem, SnapshotMap, Strategy};
@@ -34,6 +34,20 @@ pub const MAX_CLAIMS: u64 = 100;
 pub const CLAIMS: Claims = Claims::new("claims");
 
 pub const BALANCE: Item<Uint128> = Item::new("balance");
+
+/// The virtual offset used against share inflation, set from the
+/// token's decimals at instantiate and migrate. See
+/// `math::virtual_offset_for_decimals`. Kept out of `Config` so the
+/// config query response doesn't change.
+pub const VIRTUAL_OFFSET: Item<Uint128> = Item::new("virtual_offset");
+
+/// Loads the virtual offset. Contracts that have not been migrated to
+/// a version that stores it use an offset of 1.
+pub fn load_virtual_offset(storage: &dyn Storage) -> StdResult<Uint128> {
+    Ok(VIRTUAL_OFFSET
+        .may_load(storage)?
+        .unwrap_or_else(Uint128::one))
+}
 
 // Hooks to contracts that will receive staking and unstaking messages
 pub const HOOKS: Hooks = Hooks::new("hooks");

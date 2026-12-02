@@ -30,7 +30,8 @@ use crate::msg::{
     TotalStakedAtHeightResponse, TotalValueResponse,
 };
 use crate::state::{
-    Config, BALANCE, CLAIMS, CONFIG, HOOKS, MAX_CLAIMS, STAKED_BALANCES, STAKED_TOTAL,
+    load_virtual_offset, Config, BALANCE, CLAIMS, CONFIG, HOOKS, MAX_CLAIMS, STAKED_BALANCES,
+    STAKED_TOTAL, VIRTUAL_OFFSET,
 };
 use crate::ContractError;
 
@@ -51,10 +52,14 @@ pub fn instantiate(
     // though this provides some protection against mistakes where the
     // wrong address is provided.
     let token_address = deps.api.addr_validate(&msg.token_address)?;
-    let _: TokenInfoResponse = deps
+    let token_info: TokenInfoResponse = deps
         .querier
         .query_wasm_smart(&token_address, &cw20::Cw20QueryMsg::TokenInfo {})
         .map_err(|_| ContractError::InvalidCw20 {})?;
+    VIRTUAL_OFFSET.save(
+        deps.storage,
+        &math::virtual_offset_for_decimals(token_info.decimals),
+    )?;
 
     validate_duration(msg.unstaking_duration)?;
     let config = Config {
@@ -146,18 +151,14 @@ pub fn execute_stake(
 ) -> Result<Response, ContractError> {
     let balance = BALANCE.load(deps.storage)?;
     let staked_total = STAKED_TOTAL.load(deps.storage)?;
-    let amount_to_stake = math::amount_to_stake(staked_total, balance, amount);
+    let offset = load_virtual_offset(deps.storage)?;
+    let amount_to_stake = math::amount_to_stake(staked_total, balance, amount, offset);
     // the tokens would be added to the pool without giving the sender
     // any shares or voting power.
     if amount_to_stake.is_zero() {
         return Err(ContractError::StakeTooSmall {});
     }
     let new_balance = balance.checked_add(amount).map_err(StdError::overflow)?;
-    // reject stakes whose shares would be worth noticeably less than
-    // what was sent. see `math::MIN_STAKE_VALUE_PERCENT`.
-    if !math::stake_keeps_value(staked_total, new_balance, amount, amount_to_stake) {
-        return Err(ContractError::StakeRoundingLoss {});
-    }
     STAKED_BALANCES.update(
         deps.storage,
         &sender,
@@ -201,7 +202,8 @@ pub fn execute_unstake(
     if amount > staked_total {
         return Err(ContractError::ImpossibleUnstake {});
     }
-    let amount_to_claim = math::amount_to_claim(staked_total, balance, amount);
+    let offset = load_virtual_offset(deps.storage)?;
+    let amount_to_claim = math::amount_to_claim(staked_total, balance, amount, offset);
     STAKED_BALANCES.update(
         deps.storage,
         &info.sender,
@@ -218,7 +220,7 @@ pub fn execute_unstake(
     )?;
     let new_balance = if amount == staked_total {
         // the last stake has left. whatever remains is the value held
-        // by the virtual share (see `math::VIRTUAL_OFFSET`). stop
+        // by the virtual shares (see `math::virtual_offset_for_decimals`). stop
         // tracking it so it stays locked in the contract. otherwise the
         // next staker into the empty pool, minted 1:1, would collect
         // it, and an inflation attacker could recover their donation.
@@ -422,7 +424,8 @@ pub fn query_staked_value(
     } else {
         // matches what unstaking `staked` would return. staked <=
         // total, which is the invariant for `amount_to_claim`.
-        let value = math::amount_to_claim(total, balance, staked);
+        let value =
+            math::amount_to_claim(total, balance, staked, load_virtual_offset(deps.storage)?);
         Ok(StakedValueResponse { value })
     }
 }
@@ -539,6 +542,19 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
             }
         }
     }
+
+    // set the virtual offset used against share inflation from the
+    // token's decimals. for an existing pool with rewards this moves
+    // the share price by a rounding-sized amount: the virtual shares
+    // hold about offset / (staked_total + offset) of the rewards.
+    let token_address = CONFIG.load(deps.storage)?.token_address;
+    let token_info: TokenInfoResponse = deps
+        .querier
+        .query_wasm_smart(&token_address, &cw20::Cw20QueryMsg::TokenInfo {})?;
+    VIRTUAL_OFFSET.save(
+        deps.storage,
+        &math::virtual_offset_for_decimals(token_info.decimals),
+    )?;
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 

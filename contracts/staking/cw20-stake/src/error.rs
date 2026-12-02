@@ -51,9 +51,6 @@ pub enum ContractError {
     #[error("Stake amount is too small to mint any staked shares")]
     StakeTooSmall {},
 
-    #[error("Stake would lose more than 1% of its value to rounding")]
-    StakeRoundingLoss {},
-
     #[error("Can not fund rewards while nothing is staked")]
     FundWhileNothingStaked {},
 
