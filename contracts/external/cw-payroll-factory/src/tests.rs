@@ -839,3 +839,19 @@ fn test_receive_from_matching_cw20_funds_vest() {
         Uint128::zero()
     );
 }
+
+/// Migrating sets the contract version to the current one, so
+/// deployed factories can be upgraded in place.
+#[test]
+fn test_migrate_update_version() {
+    use crate::contract::{migrate, CONTRACT_NAME, CONTRACT_VERSION};
+    use crate::msg::MigrateMsg;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env};
+
+    let mut deps = mock_dependencies();
+    cw2::set_contract_version(&mut deps.storage, "crates.io:cw-payroll-factory", "0.0.1").unwrap();
+    migrate(deps.as_mut(), mock_env(), MigrateMsg {}).unwrap();
+    let version = cw2::get_contract_version(&deps.storage).unwrap();
+    assert_eq!(version.version, CONTRACT_VERSION);
+    assert_eq!(version.contract, CONTRACT_NAME);
+}

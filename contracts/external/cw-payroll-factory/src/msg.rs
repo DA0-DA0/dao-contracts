@@ -25,6 +25,9 @@ pub enum ExecuteMsg {
     UpdateCodeId { vesting_code_id: u64 },
 }
 
+#[cw_serde]
+pub struct MigrateMsg {}
+
 // Receiver setup
 #[cw_serde]
 pub enum ReceiveMsg {
