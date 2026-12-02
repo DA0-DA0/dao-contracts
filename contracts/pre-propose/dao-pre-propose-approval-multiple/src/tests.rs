@@ -2765,7 +2765,7 @@ fn test_propose_too_large() {
 
     let err: PreProposeError = propose_with(
         &mut app,
-        pre_propose,
+        pre_propose.clone(),
         "ekez",
         "a".repeat(dao_voting::proposal::MAX_PROPOSAL_SIZE as usize),
         vec!["A", "B"],
@@ -2776,6 +2776,22 @@ fn test_propose_too_large() {
     .downcast()
     .unwrap();
     assert!(err.to_string().contains("proposal is too large"), "{err}");
+
+    // The automatic vote is stored apart from the proposal, so a long
+    // rationale does not count towards the size limit.
+    propose_with(
+        &mut app,
+        pre_propose,
+        "ekez",
+        "a".repeat(dao_voting::proposal::MAX_PROPOSAL_SIZE as usize - 2_000),
+        vec!["A", "B"],
+        Some(MultipleChoiceAutoVote {
+            vote: MultipleChoiceVote { option_id: 0 },
+            rationale: Some("r".repeat(5_000)),
+        }),
+        &[],
+    )
+    .unwrap();
 }
 
 #[test]

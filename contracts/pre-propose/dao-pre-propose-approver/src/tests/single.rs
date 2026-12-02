@@ -2124,6 +2124,22 @@ fn test_proposal_completed_hook_never_errors() {
         approver_proposal_id,
     );
 
+    // A status the hook does not act on is ignored.
+    let res = app
+        .execute_contract(
+            proposal_single_approver.clone(),
+            pre_propose_approver.clone(),
+            &ApproverExecuteMsg::ProposalCompletedHook {
+                proposal_id: approver_proposal_id,
+                new_status: Status::Open,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res.has_event(&cosmwasm_std::Event::new("wasm").add_attribute("ignored_status", "open"))
+    );
+
     // A proposal this module did not create is ignored.
     app.execute_contract(
         proposal_single_approver.clone(),

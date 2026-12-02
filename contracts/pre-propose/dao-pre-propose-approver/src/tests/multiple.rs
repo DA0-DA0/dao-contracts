@@ -2218,3 +2218,81 @@ fn test_approved_proposal_creation_failure_rejects_without_opening_approver() {
     let deposit = get_deposit_info(&app, pre_propose, 1);
     assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
 }
+
+#[test]
+fn test_proposal_completed_hook_never_errors() {
+    let mut app = App::default();
+    // Keeps contract addresses in line with the approver address constant.
+    let _ = instantiate_cw20_base_default(&mut app);
+    let DefaultTestSetup {
+        core_addr: _,
+        proposal_multiple: _,
+        pre_propose,
+        approver_core_addr: _,
+        proposal_single_approver,
+        pre_propose_approver,
+    } = setup_default_test(&mut app, None, false);
+
+    let pre_propose_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    let approver_proposal_id =
+        get_latest_single_proposal_id(&app, proposal_single_approver.clone());
+    approve_proposal(
+        &mut app,
+        proposal_single_approver.clone(),
+        "ekez",
+        approver_proposal_id,
+    );
+
+    // A status the hook does not act on is ignored.
+    let res = app
+        .execute_contract(
+            proposal_single_approver.clone(),
+            pre_propose_approver.clone(),
+            &ApproverExecuteMsg::ProposalCompletedHook {
+                proposal_id: approver_proposal_id,
+                new_status: Status::Open,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        res.has_event(&cosmwasm_std::Event::new("wasm").add_attribute("ignored_status", "open"))
+    );
+
+    // A proposal this module did not create is ignored.
+    app.execute_contract(
+        proposal_single_approver.clone(),
+        pre_propose_approver.clone(),
+        &ApproverExecuteMsg::ProposalCompletedHook {
+            proposal_id: 99,
+            new_status: Status::Executed,
+        },
+        &[],
+    )
+    .unwrap();
+
+    // If the approval contract refuses the approve message (here because the
+    // approval proposal was already approved), the hook still succeeds.
+    let res = app
+        .execute_contract(
+            proposal_single_approver,
+            pre_propose_approver,
+            &ApproverExecuteMsg::ProposalCompletedHook {
+                proposal_id: approver_proposal_id,
+                new_status: Status::Executed,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(res.has_event(
+        &cosmwasm_std::Event::new("wasm").add_attribute("method", "approval_message_failed")
+    ));
+
+    let proposal = get_approval_proposal(&app, pre_propose, pre_propose_id);
+    assert_eq!(
+        proposal.status,
+        ApprovalProposalStatus::Approved {
+            created_proposal_id: 1
+        }
+    );
+}

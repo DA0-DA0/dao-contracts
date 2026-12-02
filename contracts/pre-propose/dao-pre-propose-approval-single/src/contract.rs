@@ -303,9 +303,16 @@ fn get_rejected_deposit_messages(
 
 /// Errors if the proposal would be too large for the proposal module to store
 /// once approved. The proposal module stores more fields than the propose
-/// message, so this only catches proposals that would certainly fail.
+/// message, so this only catches proposals that would certainly fail. The
+/// automatic vote (and its rationale) is left out because the proposal module
+/// stores it separately from the proposal, so it does not count towards the
+/// size limit.
 fn check_proposal_size(msg: &ProposeMsg) -> Result<(), PreProposeError> {
-    let size = cosmwasm_std::to_json_vec(msg)?.len() as u64;
+    let stored = ProposeMsg {
+        vote: None,
+        ..msg.clone()
+    };
+    let size = cosmwasm_std::to_json_vec(&stored)?.len() as u64;
     if size > MAX_PROPOSAL_SIZE {
         return Err(PreProposeError::Std(StdError::generic_err(format!(
             "proposal is too large: {size} bytes exceeds the maximum of {MAX_PROPOSAL_SIZE} bytes"
