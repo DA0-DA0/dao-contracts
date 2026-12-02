@@ -573,3 +573,269 @@ pub fn test_inconsistent_cw20_amount() {
         }
     );
 }
+
+/// Instantiates a cw20 token with `INITIAL_BALANCE` for each of
+/// `holders`.
+fn instantiate_cw20(app: &mut App, cw20_code_id: u64, holders: &[&str]) -> Addr {
+    app.instantiate_contract(
+        cw20_code_id,
+        Addr::unchecked(ALICE),
+        &cw20_base::msg::InstantiateMsg {
+            name: "cw20 token".to_string(),
+            symbol: "cwtwenty".to_string(),
+            decimals: 6,
+            initial_balances: holders
+                .iter()
+                .map(|address| Cw20Coin {
+                    address: address.to_string(),
+                    amount: Uint128::new(INITIAL_BALANCE),
+                })
+                .collect(),
+            mint: None,
+            marketing: None,
+        },
+        &[],
+        "cw20-base",
+        None,
+    )
+    .unwrap()
+}
+
+/// Instantiates a payroll factory owned by Alice.
+fn instantiate_factory(app: &mut App) -> Addr {
+    let code_id = app.store_code(cw_payroll_factory_contract());
+    let cw_vesting_code_id = app.store_code(cw_vesting_contract());
+    app.instantiate_contract(
+        code_id,
+        Addr::unchecked("CREATOR"),
+        &InstantiateMsg {
+            owner: Some(ALICE.to_string()),
+            vesting_code_id: cw_vesting_code_id,
+        },
+        &[],
+        "cw-payroll-factory",
+        None,
+    )
+    .unwrap()
+}
+
+fn payroll_msg(denom: UncheckedDenom, total: Uint128) -> PayrollInstantiateMsg {
+    PayrollInstantiateMsg {
+        owner: None,
+        recipient: BOB.to_string(),
+        title: "title".to_string(),
+        description: None,
+        total,
+        denom,
+        schedule: Schedule::SaturatingLinear,
+        vesting_duration_seconds: 1,
+        unbonding_duration_seconds: 0,
+        start_time: None,
+    }
+}
+
+fn cw20_balance(app: &App, cw20: &Addr, address: &Addr) -> Uint128 {
+    let res: cw20::BalanceResponse = app
+        .wrap()
+        .query_wasm_smart(
+            cw20,
+            &cw20::Cw20QueryMsg::Balance {
+                address: address.to_string(),
+            },
+        )
+        .unwrap();
+    res.balance
+}
+
+fn list_vesting_contracts(app: &App, factory: &Addr) -> Vec<VestingContract> {
+    app.wrap()
+        .query_wasm_smart(
+            factory,
+            &QueryMsg::ListVestingContracts {
+                start_after: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+}
+
+/// Calling `Receive` directly, without going through the cw20's
+/// `Send`, must not let a non-owner impersonate the factory owner and
+/// spend cw20 tokens held by the factory.
+#[test]
+fn test_direct_receive_with_spoofed_sender_rejected() {
+    let mut app = App::default();
+    let cw20_code_id = app.store_code(cw20_base_contract());
+    let factory_addr = instantiate_factory(&mut app);
+    let cw20_addr = instantiate_cw20(&mut app, cw20_code_id, &[ALICE]);
+
+    // The factory holds some tokens, e.g. sent to it by mistake.
+    let amount = Uint128::new(1000000);
+    app.execute_contract(
+        Addr::unchecked(ALICE),
+        cw20_addr.clone(),
+        &Cw20ExecuteMsg::Transfer {
+            recipient: factory_addr.to_string(),
+            amount,
+        },
+        &[],
+    )
+    .unwrap();
+
+    let err: ContractError = app
+        .execute_contract(
+            Addr::unchecked("mallory"),
+            factory_addr.clone(),
+            &ExecuteMsg::Receive(cw20::Cw20ReceiveMsg {
+                sender: ALICE.to_string(),
+                amount,
+                msg: to_json_binary(&ReceiveMsg::InstantiatePayrollContract {
+                    instantiate_msg: payroll_msg(
+                        UncheckedDenom::Cw20(cw20_addr.to_string()),
+                        amount,
+                    ),
+                    label: "Payroll".to_string(),
+                })
+                .unwrap(),
+            }),
+            &[],
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidCw20Sender {});
+
+    // Nothing moved and nothing was recorded.
+    assert_eq!(cw20_balance(&app, &cw20_addr, &factory_addr), amount);
+    assert!(list_vesting_contracts(&app, &factory_addr).is_empty());
+}
+
+/// A `Receive` for a vest denominated in a native token is rejected,
+/// even when it comes from the owner.
+#[test]
+fn test_receive_with_native_denom_rejected() {
+    let mut app = App::default();
+    let factory_addr = instantiate_factory(&mut app);
+    let amount = Uint128::new(1000000);
+
+    let err: ContractError = app
+        .execute_contract(
+            Addr::unchecked(ALICE),
+            factory_addr.clone(),
+            &ExecuteMsg::Receive(cw20::Cw20ReceiveMsg {
+                sender: ALICE.to_string(),
+                amount,
+                msg: to_json_binary(&ReceiveMsg::InstantiatePayrollContract {
+                    instantiate_msg: payroll_msg(
+                        UncheckedDenom::Native(NATIVE_DENOM.to_string()),
+                        amount,
+                    ),
+                    label: "Payroll".to_string(),
+                })
+                .unwrap(),
+            }),
+            &[],
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidCw20Sender {});
+    assert!(list_vesting_contracts(&app, &factory_addr).is_empty());
+}
+
+/// Sending one cw20 to the factory must not fund a vest denominated
+/// in a different cw20 from the factory's own balance.
+#[test]
+fn test_receive_from_different_cw20_rejected() {
+    let mut app = App::default();
+    let cw20_code_id = app.store_code(cw20_base_contract());
+    let factory_addr = instantiate_factory(&mut app);
+    let cheap_cw20 = instantiate_cw20(&mut app, cw20_code_id, &[ALICE]);
+    let valuable_cw20 = instantiate_cw20(&mut app, cw20_code_id, &[ALICE]);
+
+    // The factory holds some of the valuable token.
+    let amount = Uint128::new(1000000);
+    app.execute_contract(
+        Addr::unchecked(ALICE),
+        valuable_cw20.clone(),
+        &Cw20ExecuteMsg::Transfer {
+            recipient: factory_addr.to_string(),
+            amount,
+        },
+        &[],
+    )
+    .unwrap();
+
+    let err: ContractError = app
+        .execute_contract(
+            Addr::unchecked(ALICE),
+            cheap_cw20.clone(),
+            &Cw20ExecuteMsg::Send {
+                contract: factory_addr.to_string(),
+                amount,
+                msg: to_json_binary(&ReceiveMsg::InstantiatePayrollContract {
+                    instantiate_msg: payroll_msg(
+                        UncheckedDenom::Cw20(valuable_cw20.to_string()),
+                        amount,
+                    ),
+                    label: "Payroll".to_string(),
+                })
+                .unwrap(),
+            },
+            &[],
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidCw20Sender {});
+
+    assert_eq!(cw20_balance(&app, &valuable_cw20, &factory_addr), amount);
+    assert_eq!(
+        cw20_balance(&app, &cheap_cw20, &factory_addr),
+        Uint128::zero()
+    );
+    assert!(list_vesting_contracts(&app, &factory_addr).is_empty());
+}
+
+/// The cw20 `Send` flow still instantiates and funds the vest, and
+/// records the cw20 sender as the instantiator.
+#[test]
+fn test_receive_from_matching_cw20_funds_vest() {
+    let mut app = App::default();
+    let cw20_code_id = app.store_code(cw20_base_contract());
+    let factory_addr = instantiate_factory(&mut app);
+    let cw20_addr = instantiate_cw20(&mut app, cw20_code_id, &[ALICE]);
+    let amount = Uint128::new(1000000);
+
+    app.execute_contract(
+        Addr::unchecked(ALICE),
+        cw20_addr.clone(),
+        &Cw20ExecuteMsg::Send {
+            contract: factory_addr.to_string(),
+            amount,
+            msg: to_json_binary(&ReceiveMsg::InstantiatePayrollContract {
+                instantiate_msg: payroll_msg(UncheckedDenom::Cw20(cw20_addr.to_string()), amount),
+                label: "Payroll".to_string(),
+            })
+            .unwrap(),
+        },
+        &[],
+    )
+    .unwrap();
+
+    let contracts = list_vesting_contracts(&app, &factory_addr);
+    assert_eq!(contracts.len(), 1);
+    assert_eq!(contracts[0].instantiator, ALICE);
+    let vesting_addr = Addr::unchecked(contracts[0].contract.clone());
+
+    let vest: Vest = app
+        .wrap()
+        .query_wasm_smart(&vesting_addr, &PayrollQueryMsg::Info {})
+        .unwrap();
+    assert_eq!(vest.status, Status::Funded);
+    assert_eq!(cw20_balance(&app, &cw20_addr, &vesting_addr), amount);
+    assert_eq!(
+        cw20_balance(&app, &cw20_addr, &factory_addr),
+        Uint128::zero()
+    );
+}

@@ -26,6 +26,9 @@ pub enum ContractError {
     #[error("reentered factory during payroll instantiation")]
     Reentrancy,
 
+    #[error("cw20 receive must come from the cw20 token the vesting contract is denominated in")]
+    InvalidCw20Sender {},
+
     #[error("vesting contract vests ({expected}) tokens, funded with ({sent})")]
     WrongFundAmount { sent: Uint128, expected: Uint128 },
 }
