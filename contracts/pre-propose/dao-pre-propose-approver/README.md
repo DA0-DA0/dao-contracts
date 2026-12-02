@@ -11,6 +11,13 @@ On instantiation, this contract registers a hook with the approval contract to a
 
 When this contract recieves a proposal as hook from `cwd-pre-propose-approval-single`, it makes an approval propose in the approval DAO. If approved, the approval proposal calls the approve message on this contract when executed. If the proposal is rejected and closed it fires off reject call.
 
+A vetoed approval proposal is treated like a rejected one and also fires the
+reject call. The proposal completed hook never errors, since the proposal module
+would respond to an error by opening proposal creation in the approver DAO to
+anyone. Statuses it does not act on and proposals it did not create are
+ignored, and if the approval contract refuses the approve or reject call, the
+error is recorded in an `approval_message_failed` attribute instead.
+
 ```text
 ┌──────────┐         Approver DAO Registers Prop Submission Hook
 │          │       ┌──────────────────────────────────────────────┐
