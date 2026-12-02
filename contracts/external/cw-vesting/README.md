@@ -116,6 +116,13 @@ limitations to our ability to inspect the SDK's state from CosmWasm,
 only funds that may be redelegated immediately (w/o an unbonding
 period) may be redelegated.
 
+`Delegate` only accepts an amount greater than zero and no larger
+than the vest's liquid funds (`total - claimed - staked - slashed`).
+Tokens held by the contract that the vest does not account for, such
+as staking rewards withdrawn to the contract or tokens sent to it
+directly, can not be delegated through the contract. Auto-compounding
+is therefore limited to the vest's own liquid funds.
+
 #### Limitations
 
 While this contract allows for delegating native tokens, it does not

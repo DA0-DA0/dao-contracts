@@ -113,7 +113,15 @@ impl<'a> Payment<'a> {
     fn liquid(&self, vesting: &Vest, staked: Uint128) -> Uint128 {
         match vesting.status {
             Status::Unfunded => Uint128::zero(),
-            Status::Funded => vesting.total() - vesting.claimed - staked - vesting.slashed,
+            // Saturating, as vests that were over-delegated before
+            // delegation was bounded by `liquid` may have more
+            // staked than they hold. Panicking here would make the
+            // vest impossible to cancel.
+            Status::Funded => vesting
+                .total()
+                .saturating_sub(vesting.claimed)
+                .saturating_sub(staked)
+                .saturating_sub(vesting.slashed),
             Status::Canceled { owner_withdrawable } => {
                 // On cancelation, all liquid funds are settled and
                 // vesting.total() is set to the amount that has
@@ -147,9 +155,25 @@ impl<'a> Payment<'a> {
                 // occured during the Funded state as those are
                 // considered when computing `owner_withdrawable`
                 // initially.
-                owner_withdrawable + (vesting.total() - vesting.claimed) - staked
+                (owner_withdrawable + vesting.total().saturating_sub(vesting.claimed))
+                    .saturating_sub(staked)
             }
         }
+    }
+
+    /// Gets the number of tokens that may currently be delegated:
+    /// the vest's liquid funds at time `t`. Tokens held by the
+    /// contract that the vest does not account for (for example
+    /// staking rewards or tokens sent directly to the contract) are
+    /// not included.
+    pub fn delegatable(
+        &self,
+        storage: &dyn Storage,
+        vesting: &Vest,
+        t: Timestamp,
+    ) -> StdResult<Uint128> {
+        let staked = self.staking.total_staked(storage, t)?;
+        Ok(self.liquid(vesting, staked))
     }
 
     /// Gets the current number tokens that may be distributed to the
@@ -225,7 +249,10 @@ impl<'a> Payment<'a> {
             // Use liquid tokens to settle vestee as much as possible
             // and return any remaining liquid funds to the owner.
             let liquid = self.liquid(&vesting, staked);
-            let claimable = (vesting.vested(t) - vesting.claimed).saturating_sub(vesting.slashed);
+            let claimable = vesting
+                .vested(t)
+                .saturating_sub(vesting.claimed)
+                .saturating_sub(vesting.slashed);
             let to_vestee = min(claimable, liquid);
             let to_owner = liquid - to_vestee;
 
@@ -235,8 +262,12 @@ impl<'a> Payment<'a> {
             // the owners entitlement to the staked tokens is all
             // staked tokens that are not needed to settle the
             // vestee.
-            let owner_outstanding =
-                staked - (vesting.vested(t) - vesting.claimed).saturating_sub(vesting.slashed);
+            let owner_outstanding = staked.saturating_sub(
+                vesting
+                    .vested(t)
+                    .saturating_sub(vesting.claimed)
+                    .saturating_sub(vesting.slashed),
+            );
 
             vesting.cancel(t, owner_outstanding);
             self.vesting.save(storage, &vesting)?;

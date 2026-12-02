@@ -707,3 +707,245 @@ fn test_constant_piecewise_not_allowed() {
 
     setup_test_case(&mut app, instantiate, &[]);
 }
+
+const VALIDATOR: &str = "testvaloper1";
+
+/// Sets up an app with a staking module and a funded native vest of
+/// `total` tokens paid to BOB. BOB also holds INITIAL_BALANCE tokens
+/// of his own.
+fn setup_staking_vest(total: u128) -> (App, Addr) {
+    let validator = Validator {
+        address: VALIDATOR.to_string(),
+        commission: Decimal::percent(1),
+        max_commission: Decimal::percent(100),
+        max_change_rate: Decimal::percent(1),
+    };
+
+    let mut app = AppBuilder::default().build(|router, api, storage| {
+        router
+            .staking
+            .setup(
+                storage,
+                StakingInfo {
+                    bonded_denom: NATIVE_DENOM.to_string(),
+                    unbonding_time: 60,
+                    apr: Decimal::percent(10),
+                },
+            )
+            .unwrap();
+        router
+            .staking
+            .add_validator(api, storage, &mock_env().block, validator)
+            .unwrap();
+    });
+
+    for addr in [OWNER, BOB] {
+        app.sudo(SudoMsg::Bank(BankSudo::Mint {
+            to_address: addr.to_string(),
+            amount: coins(INITIAL_BALANCE, NATIVE_DENOM),
+        }))
+        .unwrap();
+    }
+
+    let vesting_id = app.store_code(cw_vesting_contract());
+    let vesting = app
+        .instantiate_contract(
+            vesting_id,
+            Addr::unchecked(OWNER),
+            &InstantiateMsg {
+                denom: UncheckedDenom::Native(NATIVE_DENOM.to_string()),
+                total: Uint128::new(total),
+                ..Default::default()
+            },
+            &coins(total, NATIVE_DENOM),
+            "cw-vesting",
+            None,
+        )
+        .unwrap();
+
+    (app, vesting)
+}
+
+fn delegate(app: &mut App, vesting: &Addr, amount: u128) -> anyhow::Result<()> {
+    app.execute_contract(
+        Addr::unchecked(BOB),
+        vesting.clone(),
+        &ExecuteMsg::Delegate {
+            validator: VALIDATOR.to_string(),
+            amount: Uint128::new(amount),
+        },
+        &[],
+    )
+    .map(|_| ())
+}
+
+/// Asserts that delegating `amount` is rejected because it is zero or
+/// more than the vest's `liquid` funds.
+fn assert_invalid_delegation(app: &mut App, vesting: &Addr, amount: u128, liquid: u128) {
+    let err: cw_vesting::ContractError = delegate(app, vesting, amount)
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert_eq!(
+        err,
+        cw_vesting::ContractError::InvalidDelegation {
+            request: Uint128::new(amount),
+            liquid: Uint128::new(liquid),
+        }
+    );
+}
+
+/// Regression test: the vest recipient sends a single token to the
+/// vesting contract and then tries to delegate more than the vest
+/// holds. If that were allowed, the staked amount would exceed the
+/// vest's total and every later call to `liquid` would underflow,
+/// making `Cancel` (and `Distribute`) fail forever.
+#[test]
+fn test_over_delegation_rejected_and_cancel_works() {
+    let (mut app, vesting) = setup_staking_vest(TOTAL_VEST);
+
+    // Bob tops up the contract's bank balance by one token.
+    app.send_tokens(
+        Addr::unchecked(BOB),
+        vesting.clone(),
+        &coins(1, NATIVE_DENOM),
+    )
+    .unwrap();
+
+    // Delegating more than the vest's liquid amount is rejected.
+    assert_invalid_delegation(&mut app, &vesting, TOTAL_VEST + 1, TOTAL_VEST);
+
+    // Delegating the full liquid amount is fine.
+    delegate(&mut app, &vesting, TOTAL_VEST).unwrap();
+
+    // Halfway through the vest the owner can still cancel.
+    app.update_block(|block| block.time = block.time.plus_seconds(604800 / 2));
+    app.execute_contract(
+        Addr::unchecked(OWNER),
+        vesting.clone(),
+        &ExecuteMsg::Cancel {},
+        &[],
+    )
+    .unwrap();
+
+    let vest = get_vesting_payment(&app, vesting.clone());
+    assert_eq!(
+        vest.status,
+        Status::Canceled {
+            owner_withdrawable: Uint128::new(TOTAL_VEST / 2)
+        }
+    );
+    let distributable: Uint128 = app
+        .wrap()
+        .query_wasm_smart(vesting, &QueryMsg::Distributable { t: None })
+        .unwrap();
+    assert_eq!(distributable, Uint128::zero());
+}
+
+/// Delegation is bounded by the vest's liquid amount: exactly the
+/// liquid amount is allowed, one more is not, and zero is rejected.
+#[test]
+fn test_delegate_bounds() {
+    let (mut app, vesting) = setup_staking_vest(100);
+
+    // Zero is rejected.
+    assert_invalid_delegation(&mut app, &vesting, 0, 100);
+
+    // Half vests and Bob claims 20 of it, leaving 80 liquid.
+    app.update_block(|block| block.time = block.time.plus_seconds(604800 / 2));
+    app.execute_contract(
+        Addr::unchecked(BOB),
+        vesting.clone(),
+        &ExecuteMsg::Distribute {
+            amount: Some(Uint128::new(20)),
+        },
+        &[],
+    )
+    .unwrap();
+
+    // Stake some, leaving 50 liquid.
+    delegate(&mut app, &vesting, 30).unwrap();
+
+    // Liquid + 1 is rejected.
+    assert_invalid_delegation(&mut app, &vesting, 51, 50);
+
+    // Exactly the liquid amount is allowed.
+    delegate(&mut app, &vesting, 50).unwrap();
+
+    // Nothing is left to delegate, even if extra tokens (for example
+    // staking rewards) land in the contract's balance.
+    app.send_tokens(
+        Addr::unchecked(BOB),
+        vesting.clone(),
+        &coins(10, NATIVE_DENOM),
+    )
+    .unwrap();
+    assert_invalid_delegation(&mut app, &vesting, 1, 0);
+}
+
+/// A vest that is already over-delegated (for example one deployed
+/// before delegation was bounded and then migrated) must not panic on
+/// `Distributable`, `Distribute` or `Cancel`.
+#[test]
+fn test_cancel_over_delegated_vest_does_not_panic() {
+    let env = mock_env;
+    let mut deps = mock_dependencies();
+    let deps = deps.as_mut();
+    PAYMENT
+        .initialize(
+            deps.storage,
+            VestInit {
+                total: Uint128::new(100),
+                schedule: Schedule::SaturatingLinear,
+                start_time: env().block.time,
+                duration_seconds: 100,
+                denom: CheckedDenom::Native(NATIVE_DENOM.to_string()),
+                recipient: Addr::unchecked("recipient"),
+                title: "title".to_string(),
+                description: None,
+            },
+        )
+        .unwrap();
+    PAYMENT.set_funded(deps.storage).unwrap();
+    cw_ownable::initialize_owner(deps.storage, deps.api, Some("owner")).unwrap();
+
+    // Simulate the bad state directly: 101 staked against a 100
+    // token vest.
+    PAYMENT
+        .on_delegate(
+            deps.storage,
+            env().block.time,
+            "validator".to_string(),
+            Uint128::new(101),
+        )
+        .unwrap();
+
+    let t = env().block.time.plus_seconds(50);
+    let vest = PAYMENT.get_vest(deps.storage).unwrap();
+    assert_eq!(
+        PAYMENT.distributable(deps.storage, &vest, t).unwrap(),
+        Uint128::zero()
+    );
+    assert!(matches!(
+        PAYMENT.distribute(deps.storage, t, None).unwrap_err(),
+        ContractError::InvalidWithdrawal { .. }
+    ));
+
+    // Cancel succeeds. Nothing is liquid, so the owner is owed every
+    // staked token that is not needed to pay the 50 vested tokens.
+    let msgs = PAYMENT
+        .cancel(deps.storage, t, &Addr::unchecked("owner"))
+        .unwrap();
+    assert_eq!(msgs.len(), 1); // only SetWithdrawAddress
+    let vest = PAYMENT.get_vest(deps.storage).unwrap();
+    assert_eq!(
+        vest.status,
+        Status::Canceled {
+            owner_withdrawable: Uint128::new(51)
+        }
+    );
+    assert_eq!(
+        PAYMENT.distributable(deps.storage, &vest, t).unwrap(),
+        Uint128::zero()
+    );
+}
