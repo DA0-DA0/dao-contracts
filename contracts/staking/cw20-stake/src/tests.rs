@@ -700,9 +700,11 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(100u128)
     );
+    // the virtual share used against share inflation owns a sliver of
+    // the rewards: floor(100 * 201 / 101) = 199.
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR1.to_string()),
-        Uint128::from(200u128)
+        Uint128::from(199u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -740,9 +742,10 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(150u128)
     );
+    // floor(50 * 301 / 151) = 99
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR2.to_string()),
-        Uint128::from(100u128)
+        Uint128::from(99u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -779,11 +782,13 @@ fn test_auto_compounding_staking() {
     );
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR1.to_string()),
-        Uint128::from(260u128)
+        // floor(100 * 391 / 151) = 258
+        Uint128::from(258u128)
     );
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR2.to_string()),
-        Uint128::from(130u128)
+        // floor(50 * 391 / 151) = 129
+        Uint128::from(129u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -807,7 +812,8 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(125u128)
     );
-    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::from(65u128));
+    // floor(25 * 391 / 151) = 64
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::from(64u128));
 }
 
 #[test]
@@ -1352,4 +1358,235 @@ fn test_migrate_rejects_other_contracts() {
             actual: "crates.io:other".to_string(),
         }
     );
+}
+
+fn fund_tokens(
+    app: &mut App,
+    staking_addr: &Addr,
+    cw20_addr: &Addr,
+    sender: &str,
+    amount: Uint128,
+) -> AnyResult<AppResponse> {
+    let msg = cw20::Cw20ExecuteMsg::Send {
+        contract: staking_addr.to_string(),
+        amount,
+        msg: to_json_binary(&ReceiveMsg::Fund {}).unwrap(),
+    };
+    app.execute_contract(Addr::unchecked(sender), cw20_addr.clone(), &msg, &[])
+}
+
+/// Runs the first-depositor share inflation attack: the attacker
+/// stakes 1 unit into an empty pool, donates `donation` with `Fund`,
+/// the victim stakes `deposit`, and the attacker unstakes their single
+/// share. Returns the attacker's token balance before and after, and
+/// the shares the victim received.
+fn run_inflation_attack(donation: u128, deposit: u128) -> (Uint128, Uint128, Uint128) {
+    let attacker = ADDR1;
+    let victim = ADDR2;
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: attacker.to_string(),
+                amount: Uint128::new(donation + 1),
+            },
+            Cw20Coin {
+                address: victim.to_string(),
+                amount: Uint128::new(deposit),
+            },
+        ],
+        None,
+    );
+    let attacker_initial = get_balance(&app, &cw20_addr, attacker);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        attacker,
+        Uint128::new(donation),
+    )
+    .unwrap();
+    app.update_block(next_block);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(victim, &[]),
+        Uint128::new(deposit),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    let victim_shares = query_staked_balance(&app, &staking_addr, victim);
+
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    let attacker_final = get_balance(&app, &cw20_addr, attacker);
+
+    (attacker_initial, attacker_final, victim_shares)
+}
+
+/// Regression test for the first-depositor share inflation attack.
+/// Without a defence the victim's deposit mints 0 shares (D <= S) or
+/// rounds down to a handful of shares (D = 1.9S), and the attacker's
+/// single share redeems the victim's tokens.
+#[test]
+fn test_first_depositor_inflation_attack_is_unprofitable() {
+    let donation = 1_000_000u128;
+    for deposit in [donation, donation * 19 / 10] {
+        let (attacker_initial, attacker_final, victim_shares) =
+            run_inflation_attack(donation, deposit);
+        assert!(
+            attacker_final < attacker_initial,
+            "attack profitable with deposit {}: attacker started with {} and ended with {}",
+            deposit,
+            attacker_initial,
+            attacker_final,
+        );
+        assert!(
+            !victim_shares.is_zero(),
+            "victim received no shares for deposit {}",
+            deposit,
+        );
+    }
+}
+
+#[test]
+fn test_stake_rejects_zero_shares() {
+    let donation = 1_000_000u128;
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(donation + 1),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(donation),
+            },
+        ],
+        None,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(donation),
+    )
+    .unwrap();
+
+    // half the donation would mint 0 shares, so the stake is rejected
+    // and the victim keeps their tokens.
+    let err: ContractError = stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(donation / 2),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::StakeTooSmall {});
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(donation));
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::zero()
+    );
+    assert_eq!(
+        query_total_value(&app, &staking_addr),
+        Uint128::new(donation + 1)
+    );
+}
+
+#[test]
+fn test_fund_rejected_while_nothing_staked() {
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![Cw20Coin {
+            address: ADDR1.to_string(),
+            amount: Uint128::new(1000),
+        }],
+        None,
+    );
+
+    // nothing staked yet.
+    let err: ContractError = fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::FundWhileNothingStaked {});
+
+    // funding works once something is staked, from any sender.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100),
+    )
+    .unwrap();
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::new(200));
+
+    // and is rejected again after everyone unstakes.
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
+    let err: ContractError = fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::FundWhileNothingStaked {});
 }

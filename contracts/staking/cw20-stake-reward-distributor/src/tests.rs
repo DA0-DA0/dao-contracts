@@ -16,6 +16,10 @@ use cw20_stake_reward_distributor::ContractError;
 
 const OWNER: &str = "owner";
 const OWNER2: &str = "owner2";
+const STAKER: &str = "staker";
+/// Tokens staked before rewards are distributed. cw20-stake rejects
+/// `Fund` while nothing is staked.
+const STAKED: u128 = 100;
 
 fn instantiate_cw20(app: &mut App, initial_balances: Vec<Cw20Coin>) -> Addr {
     let cw20_id = app.store_code(cw20_base_contract());
@@ -48,6 +52,20 @@ fn instantiate_staking(app: &mut App, cw20_addr: Addr) -> Addr {
         None,
     )
     .unwrap()
+}
+
+fn stake(app: &mut App, cw20_addr: &Addr, staking_addr: &Addr) {
+    app.execute_contract(
+        Addr::unchecked(STAKER),
+        cw20_addr.clone(),
+        &cw20::Cw20ExecuteMsg::Send {
+            contract: staking_addr.to_string(),
+            amount: Uint128::new(STAKED),
+            msg: to_json_binary(&cw20_stake::msg::ReceiveMsg::Stake {}).unwrap(),
+        },
+        &[],
+    )
+    .unwrap();
 }
 
 fn instantiate_distributor(app: &mut App, msg: InstantiateMsg) -> Addr {
@@ -190,12 +208,19 @@ fn test_distribute() {
 
     let cw20_addr = instantiate_cw20(
         &mut app,
-        vec![cw20::Cw20Coin {
-            address: OWNER.to_string(),
-            amount: Uint128::from(1000u64),
-        }],
+        vec![
+            cw20::Cw20Coin {
+                address: OWNER.to_string(),
+                amount: Uint128::from(1000u64),
+            },
+            cw20::Cw20Coin {
+                address: STAKER.to_string(),
+                amount: Uint128::new(STAKED),
+            },
+        ],
     );
     let staking_addr = instantiate_staking(&mut app, cw20_addr.clone());
+    stake(&mut app, &cw20_addr, &staking_addr);
 
     let msg = InstantiateMsg {
         owner: OWNER.to_string(),
@@ -222,7 +247,7 @@ fn test_distribute() {
     .unwrap();
 
     let staking_balance = get_balance_cw20(&app, cw20_addr.clone(), staking_addr.clone());
-    assert_eq!(staking_balance, Uint128::new(10));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 10));
 
     let distributor_info = get_info(&app, distributor_addr.clone());
     assert_eq!(distributor_info.balance, Uint128::new(990));
@@ -238,7 +263,7 @@ fn test_distribute() {
     .unwrap();
 
     let staking_balance = get_balance_cw20(&app, cw20_addr.clone(), staking_addr.clone());
-    assert_eq!(staking_balance, Uint128::new(510));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 510));
 
     let distributor_info = get_info(&app, distributor_addr.clone());
     assert_eq!(distributor_info.balance, Uint128::new(490));
@@ -254,7 +279,7 @@ fn test_distribute() {
     .unwrap();
 
     let staking_balance = get_balance_cw20(&app, cw20_addr.clone(), staking_addr.clone());
-    assert_eq!(staking_balance, Uint128::new(1000));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 1000));
 
     let distributor_info = get_info(&app, distributor_addr.clone());
     assert_eq!(distributor_info.balance, Uint128::new(0));
@@ -277,7 +302,7 @@ fn test_distribute() {
     assert!(matches!(err, ContractError::ZeroRewards {}));
 
     let staking_balance = get_balance_cw20(&app, cw20_addr, staking_addr);
-    assert_eq!(staking_balance, Uint128::new(1000));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 1000));
 
     let distributor_info = get_info(&app, distributor_addr.clone());
     assert_eq!(distributor_info.balance, Uint128::new(0));
@@ -402,12 +427,19 @@ fn test_withdraw() {
 
     let cw20_addr = instantiate_cw20(
         &mut app,
-        vec![cw20::Cw20Coin {
-            address: OWNER.to_string(),
-            amount: Uint128::from(1000u64),
-        }],
+        vec![
+            cw20::Cw20Coin {
+                address: OWNER.to_string(),
+                amount: Uint128::from(1000u64),
+            },
+            cw20::Cw20Coin {
+                address: STAKER.to_string(),
+                amount: Uint128::new(STAKED),
+            },
+        ],
     );
     let staking_addr = instantiate_staking(&mut app, cw20_addr.clone());
+    stake(&mut app, &cw20_addr, &staking_addr);
 
     let msg = InstantiateMsg {
         owner: OWNER.to_string(),
@@ -434,7 +466,7 @@ fn test_withdraw() {
     .unwrap();
 
     let staking_balance = get_balance_cw20(&app, cw20_addr.clone(), staking_addr);
-    assert_eq!(staking_balance, Uint128::new(10));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 10));
 
     let distributor_info = get_info(&app, distributor_addr.clone());
     assert_eq!(distributor_info.balance, Uint128::new(990));
@@ -477,12 +509,19 @@ fn test_dao_deploy() {
 
     let cw20_addr = instantiate_cw20(
         &mut app,
-        vec![cw20::Cw20Coin {
-            address: OWNER.to_string(),
-            amount: Uint128::from(1000u64),
-        }],
+        vec![
+            cw20::Cw20Coin {
+                address: OWNER.to_string(),
+                amount: Uint128::from(1000u64),
+            },
+            cw20::Cw20Coin {
+                address: STAKER.to_string(),
+                amount: Uint128::new(STAKED),
+            },
+        ],
     );
     let staking_addr = instantiate_staking(&mut app, cw20_addr.clone());
+    stake(&mut app, &cw20_addr, &staking_addr);
 
     let msg = InstantiateMsg {
         owner: OWNER.to_string(),
@@ -517,7 +556,7 @@ fn test_dao_deploy() {
     .unwrap();
 
     let staking_balance = get_balance_cw20(&app, cw20_addr, staking_addr);
-    assert_eq!(staking_balance, Uint128::new(10));
+    assert_eq!(staking_balance, Uint128::new(STAKED + 10));
 
     let distributor_info = get_info(&app, distributor_addr);
     assert_eq!(distributor_info.balance, Uint128::new(990));

@@ -147,6 +147,11 @@ pub fn execute_stake(
     let balance = BALANCE.load(deps.storage)?;
     let staked_total = STAKED_TOTAL.load(deps.storage)?;
     let amount_to_stake = math::amount_to_stake(staked_total, balance, amount);
+    // the tokens would be added to the pool without giving the sender
+    // any shares or voting power.
+    if amount_to_stake.is_zero() {
+        return Err(ContractError::StakeTooSmall {});
+    }
     STAKED_BALANCES.update(
         deps.storage,
         &sender,
@@ -287,6 +292,11 @@ pub fn execute_fund(
     sender: &Addr,
     amount: Uint128,
 ) -> Result<Response, ContractError> {
+    // with nothing staked there is no one to receive the rewards, and
+    // the first staker would take them all.
+    if STAKED_TOTAL.load(deps.storage)?.is_zero() {
+        return Err(ContractError::FundWhileNothingStaked {});
+    }
     BALANCE.update(deps.storage, |balance| -> StdResult<_> {
         balance.checked_add(amount).map_err(StdError::overflow)
     })?;
@@ -399,11 +409,9 @@ pub fn query_staked_value(
             value: Uint128::zero(),
         })
     } else {
-        let value = staked
-            .checked_mul(balance)
-            .map_err(StdError::overflow)?
-            .checked_div(total)
-            .map_err(StdError::divide_by_zero)?;
+        // matches what unstaking `staked` would return. staked <=
+        // total, which is the invariant for `amount_to_claim`.
+        let value = math::amount_to_claim(total, balance, staked);
         Ok(StakedValueResponse { value })
     }
 }
