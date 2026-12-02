@@ -19,6 +19,8 @@ The base `MigrateMsg` supports two upgrade paths:
 - `from_under_v250` migrates a v2.4.x contract to the current state layout and
   can set a new submission policy.
 - `from_compatible` upgrades a contract from v2.5.0 or later within the same
-  major version. The state is kept as is and only the contract version is
+  major version. The base state is kept as is and the contract version is
   updated. Downgrades, other major versions and versions before v2.5.0 are
-  refused.
+  refused. Contracts whose own state changed since v2.5.0 migrate it too:
+  `dao-pre-propose-approval-single` adds the `approver` field to proposals
+  stored before v2.6.0.

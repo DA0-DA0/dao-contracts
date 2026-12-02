@@ -674,8 +674,12 @@ where
     }
 }
 
-/// The first version with the current state layout. Contracts before this
-/// version must migrate with `FromUnderV250`.
+/// The earliest version `FromCompatible` accepts. It is the first version with
+/// the current base config layout; versions before it must migrate with
+/// `FromUnderV250`. A contract built on this package whose own state changed
+/// since then must migrate that state itself (for example
+/// dao-pre-propose-approval-single adds `approver` to proposals stored before
+/// v2.6.0).
 const MIN_COMPATIBLE_VERSION: &str = "2.5.0";
 
 /// Errors unless a contract at version `actual` can be migrated to `current`

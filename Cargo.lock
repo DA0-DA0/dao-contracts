@@ -1926,6 +1926,7 @@ dependencies = [
  "dao-voting-cw20-staked",
  "dao-voting-cw4 2.4.1",
  "dao-voting-cw4 2.8.0-alpha.4",
+ "semver",
  "thiserror",
 ]
 

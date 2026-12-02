@@ -3492,12 +3492,12 @@ fn test_approve_with_failed_proposal_creation_rejects() {
     assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
 }
 
-fn set_version_v250(
+fn set_version_v260(
     deps: cosmwasm_std::DepsMut,
     _env: cosmwasm_std::Env,
     _msg: cosmwasm_std::Empty,
 ) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
-    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.5.0")?;
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.6.0")?;
     Ok(cosmwasm_std::Response::default())
 }
 
@@ -3534,20 +3534,20 @@ fn test_migrate_from_compatible() {
         ..
     } = setup_default_test(&mut app, None, false);
     let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
-    let v250_code_id = store_version_setter(&mut app, set_version_v250);
+    let v260_code_id = store_version_setter(&mut app, set_version_v260);
     let v2_99_code_id = store_version_setter(&mut app, set_version_v2_99);
     let approval_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
 
-    // Make the deployed contract look like a v2.5.0 release, then migrate it
-    // to the latest code.
+    // Make the deployed contract look like a v2.6.0 release, the first with
+    // the current proposal layout, then migrate it to the latest code.
     app.migrate_contract(
         core_addr.clone(),
         pre_propose.clone(),
         &cosmwasm_std::Empty {},
-        v250_code_id,
+        v260_code_id,
     )
     .unwrap();
-    assert_eq!(get_info(&app, pre_propose.clone()).info.version, "2.5.0");
+    assert_eq!(get_info(&app, pre_propose.clone()).info.version, "2.6.0");
     app.migrate_contract(
         core_addr.clone(),
         pre_propose.clone(),
@@ -3603,4 +3603,134 @@ fn test_migrate_from_compatible() {
         matches!(err, PreProposeError::CannotMigrateVersion { .. }),
         "{err}"
     );
+}
+
+/// A proposal as stored before v2.6.0, without the `approver` field.
+#[cosmwasm_schema::cw_serde]
+struct ProposalV250 {
+    status: ApprovalProposalStatus,
+    approval_id: u64,
+    proposer: Addr,
+    msg: dao_voting::proposal::SingleChoiceProposeMsg,
+    deposit: Option<CheckedDepositInfo>,
+}
+
+/// Makes a deployed contract look like a v2.5.0 release: rewrites its
+/// proposals in the layout from before v2.6.0 and sets the version.
+fn rewrite_as_v250(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    use crate::state::{COMPLETED_PROPOSALS, PENDING_PROPOSALS};
+    use cw_storage_plus::Map;
+
+    for (proposals, old) in [
+        (
+            PENDING_PROPOSALS,
+            Map::<u64, ProposalV250>::new("pending_proposals"),
+        ),
+        (
+            COMPLETED_PROPOSALS,
+            Map::<u64, ProposalV250>::new("completed_proposals"),
+        ),
+    ] {
+        let all = proposals
+            .range(deps.storage, None, None, cosmwasm_std::Order::Ascending)
+            .collect::<cosmwasm_std::StdResult<Vec<_>>>()?;
+        for (id, p) in all {
+            old.save(
+                deps.storage,
+                id,
+                &ProposalV250 {
+                    status: p.status,
+                    approval_id: p.approval_id,
+                    proposer: p.proposer,
+                    msg: p.msg,
+                    deposit: p.deposit,
+                },
+            )?;
+        }
+    }
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.5.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+#[test]
+fn test_migrate_from_compatible_v250_adds_approver() {
+    let mut app = App::default();
+    let DefaultTestSetup {
+        core_addr,
+        proposal_single,
+        pre_propose,
+    } = setup_default_test(&mut app, None, false);
+
+    let pending_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    let rejected_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    reject_proposal(&mut app, pre_propose.clone(), "approver", rejected_id);
+
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v250_code_id = store_version_setter(&mut app, rewrite_as_v250);
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+
+    // The old layout cannot be read as current proposals.
+    assert!(app
+        .wrap()
+        .query_wasm_smart::<Proposal>(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id: pending_id },
+            },
+        )
+        .is_err());
+
+    app.migrate_contract(
+        core_addr,
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+    assert_eq!(
+        get_info(&app, pre_propose.clone()).info.version,
+        CONTRACT_VERSION
+    );
+
+    // Both proposals now load, with the approver filled in.
+    for (id, status) in [
+        (pending_id, ApprovalProposalStatus::Pending {}),
+        (rejected_id, ApprovalProposalStatus::Rejected {}),
+    ] {
+        let proposal: Proposal = app
+            .wrap()
+            .query_wasm_smart(
+                pre_propose.clone(),
+                &QueryMsg::QueryExtension {
+                    msg: QueryExt::Proposal { id },
+                },
+            )
+            .unwrap();
+        assert_eq!(proposal.status, status);
+        assert_eq!(proposal.approver, Addr::unchecked("approver"));
+        assert_eq!(proposal.proposer, Addr::unchecked("ekez"));
+    }
+
+    // The pending proposal can still be approved.
+    let created_id = approve_proposal(&mut app, pre_propose, "approver", pending_id);
+    let created: dps::query::ProposalResponse = app
+        .wrap()
+        .query_wasm_smart(
+            proposal_single,
+            &dps::msg::QueryMsg::Proposal {
+                proposal_id: created_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.proposal.status, Status::Open);
 }

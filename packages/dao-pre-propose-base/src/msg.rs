@@ -160,9 +160,10 @@ where
         policy: Option<PreProposeSubmissionPolicy>,
     },
     /// Migrate from any version from v2.5.0 up to the new version, within the
-    /// same major version. The stored state is kept as is, so this only
-    /// updates the contract version. Downgrades and other major versions are
-    /// refused, and versions before v2.5.0 must use `FromUnderV250`.
+    /// same major version. The base state is kept as is and the contract
+    /// version is updated; contracts migrate their own state if its layout
+    /// changed. Downgrades and other major versions are refused, and versions
+    /// before v2.5.0 must use `FromUnderV250`.
     FromCompatible {},
     Extension {
         msg: MigrateExt,
