@@ -23,13 +23,19 @@ jobs:
           large-packages: false
           docker-images: true
           swap-storage: true
+      # pinned: cargo 1.100 moved build script output to
+      # target/debug/build/<pkg>/<hash>/out, which breaks osmosis-test-tube
+      # 20.1.2's build.rs (it copies its library to out/../../../deps). 1.99.1
+      # is the last toolchain coverage passed on. remove the pin once
+      # osmosis-test-tube handles the new layout.
       - uses: actions-rs/toolchain@v1
         with:
-          toolchain: stable
+          toolchain: 1.99.1
           override: true
           components: llvm-tools-preview
+      # pinned so a newer release can't raise its MSRV past the toolchain above.
       - name: cargo install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
       - name: cargo llvm-cov
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - name: Codecov
