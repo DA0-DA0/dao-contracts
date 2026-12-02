@@ -48,6 +48,12 @@ pub enum ContractError {
     #[error("Nothing to unstake")]
     NothingStaked {},
 
+    #[error("Stake amount is too small to mint any staked shares")]
+    StakeTooSmall {},
+
+    #[error("Can not fund rewards while nothing is staked")]
+    FundWhileNothingStaked {},
+
     #[error("Too many outstanding claims. Claim some tokens before unstaking more.")]
     TooManyClaims {},
 

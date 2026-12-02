@@ -105,11 +105,19 @@ fn get_balance<T: Into<String>, U: Into<String>>(
 }
 
 fn instantiate_cw20(app: &mut App, initial_balances: Vec<Cw20Coin>) -> Addr {
+    instantiate_cw20_with_decimals(app, initial_balances, 6)
+}
+
+fn instantiate_cw20_with_decimals(
+    app: &mut App,
+    initial_balances: Vec<Cw20Coin>,
+    decimals: u8,
+) -> Addr {
     let cw20_id = app.store_code(cw20_base_contract());
     let msg = cw20_base::msg::InstantiateMsg {
         name: String::from("Test"),
         symbol: String::from("TEST"),
-        decimals: 6,
+        decimals,
         initial_balances,
         mint: None,
         marketing: None,
@@ -142,8 +150,19 @@ fn setup_test_case(
     initial_balances: Vec<Cw20Coin>,
     unstaking_duration: Option<Duration>,
 ) -> (Addr, Addr) {
+    setup_test_case_with_decimals(app, initial_balances, unstaking_duration, 6)
+}
+
+/// Like `setup_test_case`, with a token of `decimals` decimals. The
+/// virtual offset is `10^min(decimals, 6)`.
+fn setup_test_case_with_decimals(
+    app: &mut App,
+    initial_balances: Vec<Cw20Coin>,
+    unstaking_duration: Option<Duration>,
+    decimals: u8,
+) -> (Addr, Addr) {
     // Instantiate cw20 contract
-    let cw20_addr = instantiate_cw20(app, initial_balances);
+    let cw20_addr = instantiate_cw20_with_decimals(app, initial_balances, decimals);
     app.update_block(next_block);
     // Instantiate staking contract
     let staking_addr = instantiate_staking(app, cw20_addr.clone(), unstaking_duration);
@@ -174,6 +193,13 @@ fn query_owner<T: Into<String>>(app: &App, contract: T) -> Ownership<Addr> {
     app.wrap()
         .query_wasm_smart(contract, &QueryMsg::Ownership {})
         .unwrap()
+}
+
+fn query_virtual_offset(app: &App, contract_addr: &Addr) -> Option<Uint128> {
+    app.wrap()
+        .query_wasm_raw(contract_addr, b"virtual_offset".as_slice())
+        .unwrap()
+        .map(|raw| cosmwasm_std::from_json(raw).unwrap())
 }
 
 fn query_total_staked<T: Into<String>>(app: &App, contract_addr: T) -> Uint128 {
@@ -652,7 +678,12 @@ fn test_auto_compounding_staking() {
         address: ADDR1.to_string(),
         amount: amount1,
     }];
-    let (staking_addr, cw20_addr) = setup_test_case(&mut app, initial_balances, None);
+    // a 0-decimal token gives a virtual offset of 1, so this test checks
+    // the reward maths on small numbers. with a 6-decimal token the 10^6
+    // virtual shares would keep almost all of these tiny rewards (see
+    // `test_rewards_with_six_decimals`).
+    let (staking_addr, cw20_addr) =
+        setup_test_case_with_decimals(&mut app, initial_balances, None, 0);
 
     let info = mock_info(ADDR1, &[]);
     let _env = mock_env();
@@ -700,9 +731,12 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(100u128)
     );
+    // the virtual share used against share inflation (offset 1 for a
+    // 0-decimal token) owns a sliver of the rewards:
+    // floor(100 * 201 / 101) = 199.
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR1.to_string()),
-        Uint128::from(200u128)
+        Uint128::from(199u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -740,9 +774,10 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(150u128)
     );
+    // floor(50 * 301 / 151) = 99
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR2.to_string()),
-        Uint128::from(100u128)
+        Uint128::from(99u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -779,11 +814,13 @@ fn test_auto_compounding_staking() {
     );
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR1.to_string()),
-        Uint128::from(260u128)
+        // floor(100 * 391 / 151) = 258
+        Uint128::from(258u128)
     );
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR2.to_string()),
-        Uint128::from(130u128)
+        // floor(50 * 391 / 151) = 129
+        Uint128::from(129u128)
     );
     assert_eq!(
         query_total_value(&app, &staking_addr),
@@ -807,7 +844,8 @@ fn test_auto_compounding_staking() {
         query_total_staked(&app, &staking_addr),
         Uint128::from(125u128)
     );
-    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::from(65u128));
+    // floor(25 * 391 / 151) = 64
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::from(64u128));
 }
 
 #[test]
@@ -1227,6 +1265,12 @@ fn test_migrate_from_v1() {
             unstaking_duration: None,
         }
     );
+
+    // the virtual offset is set from the 6-decimal token.
+    assert_eq!(
+        query_virtual_offset(&app, &staking),
+        Some(Uint128::new(1_000_000))
+    );
 }
 
 /// Seeds storage as a v2 contract at `version`, owned by `OWNER`, optionally
@@ -1270,13 +1314,49 @@ fn assert_owner(storage: &dyn cosmwasm_std::Storage, owner: &str) {
     );
 }
 
+/// Answers every wasm smart query with a cw20 `TokenInfo` response for
+/// a token with `decimals` decimals.
+fn mock_token_info(
+    deps: &mut cosmwasm_std::OwnedDeps<
+        cosmwasm_std::MemoryStorage,
+        cosmwasm_std::testing::MockApi,
+        cosmwasm_std::testing::MockQuerier,
+    >,
+    decimals: u8,
+) {
+    deps.querier.update_wasm(move |_| {
+        cosmwasm_std::SystemResult::Ok(cosmwasm_std::ContractResult::Ok(
+            to_json_binary(&cw20::TokenInfoResponse {
+                name: "Test".to_string(),
+                symbol: "TEST".to_string(),
+                decimals,
+                total_supply: Uint128::zero(),
+            })
+            .unwrap(),
+        ))
+    });
+}
+
 #[test]
 fn test_migrate_from_compatible() {
     let mut deps = mock_dependencies();
     // a contract instantiated at an earlier v2 release has no v1 config.
     seed_v2_contract(&mut deps.storage, &deps.api, "2.7.0", None);
+    mock_token_info(&mut deps, 18);
+    // before migrating, no offset is stored and 1 is used.
+    assert_eq!(
+        crate::state::VIRTUAL_OFFSET
+            .may_load(&deps.storage)
+            .unwrap(),
+        None
+    );
 
     crate::contract::migrate(deps.as_mut(), mock_env(), MigrateMsg::FromCompatible {}).unwrap();
+    // the offset is set from the token's decimals, capped at 10^6.
+    assert_eq!(
+        crate::state::load_virtual_offset(&deps.storage).unwrap(),
+        Uint128::new(1_000_000)
+    );
     assert_eq!(
         cw2::get_contract_version(&deps.storage).unwrap().version,
         crate::contract::CONTRACT_VERSION
@@ -1351,5 +1431,730 @@ fn test_migrate_rejects_other_contracts() {
             expected: "crates.io:cw20-stake".to_string(),
             actual: "crates.io:other".to_string(),
         }
+    );
+}
+
+fn fund_tokens(
+    app: &mut App,
+    staking_addr: &Addr,
+    cw20_addr: &Addr,
+    sender: &str,
+    amount: Uint128,
+) -> AnyResult<AppResponse> {
+    let msg = cw20::Cw20ExecuteMsg::Send {
+        contract: staking_addr.to_string(),
+        amount,
+        msg: to_json_binary(&ReceiveMsg::Fund {}).unwrap(),
+    };
+    app.execute_contract(Addr::unchecked(sender), cw20_addr.clone(), &msg, &[])
+}
+
+/// Outcome of `run_inflation_attack`.
+struct InflationAttackResult {
+    attacker_initial: Uint128,
+    attacker_final: Uint128,
+    victim_shares: Uint128,
+    victim_final: Uint128,
+}
+
+/// Runs the first-depositor share inflation attack, including the
+/// attempt to recover the donation through the empty pool:
+///
+/// 1. the attacker stakes 1 unit into an empty pool and donates
+///    `donation` with `Fund`.
+/// 2. the victim stakes `deposit`.
+/// 3. both exit, emptying the pool. if `attacker_exits_first`, the
+///    attacker unstakes their single share before the victim leaves
+///    (front-running the victim's exit). otherwise the victim leaves
+///    first.
+/// 4. the attacker stakes all of their tokens into the empty pool and
+///    unstakes them again, to collect anything left in the pool.
+fn run_inflation_attack(
+    donation: u128,
+    deposit: u128,
+    attacker_exits_first: bool,
+) -> InflationAttackResult {
+    let attacker = ADDR1;
+    let victim = ADDR2;
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: attacker.to_string(),
+                amount: Uint128::new(donation + 1),
+            },
+            Cw20Coin {
+                address: victim.to_string(),
+                amount: Uint128::new(deposit),
+            },
+        ],
+        None,
+    );
+    let attacker_initial = get_balance(&app, &cw20_addr, attacker);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        attacker,
+        Uint128::new(donation),
+    )
+    .unwrap();
+    app.update_block(next_block);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(victim, &[]),
+        Uint128::new(deposit),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    let victim_shares = query_staked_balance(&app, &staking_addr, victim);
+
+    let victim_exit = |app: &mut App| {
+        if !victim_shares.is_zero() {
+            unstake_tokens(app, &staking_addr, mock_info(victim, &[]), victim_shares).unwrap();
+        }
+    };
+    let attacker_exit = |app: &mut App| {
+        unstake_tokens(app, &staking_addr, mock_info(attacker, &[]), Uint128::one()).unwrap();
+    };
+    if attacker_exits_first {
+        attacker_exit(&mut app);
+        victim_exit(&mut app);
+    } else {
+        victim_exit(&mut app);
+        attacker_exit(&mut app);
+    }
+    app.update_block(next_block);
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
+
+    // re-enter the now empty pool and exit again.
+    let attacker_tokens = get_balance(&app, &cw20_addr, attacker);
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        attacker_tokens,
+    )
+    .unwrap();
+    app.update_block(next_block);
+    let attacker_shares = query_staked_balance(&app, &staking_addr, attacker);
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        attacker_shares,
+    )
+    .unwrap();
+
+    InflationAttackResult {
+        attacker_initial,
+        attacker_final: get_balance(&app, &cw20_addr, attacker),
+        victim_shares,
+        victim_final: get_balance(&app, &cw20_addr, victim),
+    }
+}
+
+/// Regression test for the first-depositor share inflation attack.
+/// Without a defence the victim's deposit mints 0 shares (D <= S) or
+/// rounds down to a handful of shares (D = 1.9S), and the attacker's
+/// single share redeems the victim's tokens. The attacker must also
+/// not be able to recover their donation by re-entering the pool
+/// after it empties. The test token has 6 decimals, so the virtual
+/// offset is 10^6.
+#[test]
+fn test_first_depositor_inflation_attack_is_unprofitable() {
+    let donation = 1_000_000u128;
+    for (deposit, attacker_exits_first) in [
+        (donation, false),
+        (donation * 19 / 10, false),
+        (donation, true),
+        (donation * 19 / 10, true),
+        (donation * 100, false),
+        (donation * 100, true),
+    ] {
+        let result = run_inflation_attack(donation, deposit, attacker_exits_first);
+        assert!(
+            result.attacker_final < result.attacker_initial,
+            "attack profitable with deposit {} (attacker exits first: {}): attacker started \
+             with {} and ended with {}",
+            deposit,
+            attacker_exits_first,
+            result.attacker_initial,
+            result.attacker_final,
+        );
+        assert!(
+            !result.victim_shares.is_zero(),
+            "victim received no shares for deposit {}",
+            deposit,
+        );
+        // rounding can still cost the victim, but never more than it
+        // costs the attacker: this is griefing, not theft.
+        let attacker_loss = result.attacker_initial - result.attacker_final;
+        let victim_loss = Uint128::new(deposit) - result.victim_final;
+        assert!(
+            victim_loss <= attacker_loss,
+            "victim lost {} but attacker only lost {} with deposit {} (attacker exits first: {})",
+            victim_loss,
+            attacker_loss,
+            deposit,
+            attacker_exits_first,
+        );
+    }
+}
+
+/// When the last staker leaves, what remains in the pool (the value
+/// held by the virtual shares) is no longer tracked, so the next staker
+/// into the empty pool can not collect it.
+#[test]
+fn test_leftover_balance_not_captured_after_full_exit() {
+    let mut app = mock_app();
+    // a 0-decimal token (virtual offset 1) keeps the leftover small and
+    // the numbers readable.
+    let (staking_addr, cw20_addr) = setup_test_case_with_decimals(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(1000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1000),
+            },
+        ],
+        None,
+        0,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    // rewards from a non-staker.
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR2,
+        Uint128::new(100),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    // floor(100 * 201 / 101) = 199
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR1),
+        Uint128::new(199)
+    );
+
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR1), Uint128::new(1099));
+    // the 1 token left belongs to the virtual share. it stays in the
+    // contract but is no longer counted.
+    assert_eq!(get_balance(&app, &cw20_addr, &staking_addr), Uint128::one());
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::zero());
+
+    // a new staker into the empty pool gets shares 1:1 and can only
+    // take back what they put in.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::new(500)
+    );
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR2),
+        Uint128::new(500)
+    );
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::new(500));
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(900));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking_addr), Uint128::one());
+}
+
+#[test]
+fn test_stake_rejects_zero_shares() {
+    let donation = 1_000_000u128;
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(donation + 1),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(donation),
+            },
+        ],
+        None,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(donation),
+    )
+    .unwrap();
+
+    // with the 10^6 virtual offset the share price is now about 2, so
+    // a 1-unit stake would mint 0 shares. it is rejected and the victim
+    // keeps their tokens.
+    let err: ContractError = stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::one(),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::StakeTooSmall {});
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(donation));
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::zero()
+    );
+    assert_eq!(
+        query_total_value(&app, &staking_addr),
+        Uint128::new(donation + 1)
+    );
+}
+
+#[test]
+fn test_fund_rejected_while_nothing_staked() {
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(1000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1000),
+            },
+        ],
+        None,
+    );
+
+    // nothing staked yet.
+    let err: ContractError = fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::FundWhileNothingStaked {});
+
+    // funding works once something is staked, including from an
+    // address that has not staked.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR2,
+        Uint128::new(100),
+    )
+    .unwrap();
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::new(200));
+
+    // and is rejected again after everyone unstakes.
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
+    let err: ContractError = fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100),
+    )
+    .unwrap_err()
+    .downcast()
+    .unwrap();
+    assert_eq!(err, ContractError::FundWhileNothingStaked {});
+}
+
+/// Many victims staking into an inflated pool each lose a little to
+/// rounding, and the attacker's single share collects it. With an
+/// offset of 1 these deposits made the attacker a profit. With the
+/// 10^6 offset of a 6-decimal token, every stake is accepted, each
+/// victim loses at most a unit to rounding, and the attacker still
+/// ends with less than they started with.
+#[test]
+fn test_multi_victim_inflation_attack_is_unprofitable() {
+    let donation = 1_000_000u128;
+    let attacker = ADDR1;
+    let victims = [
+        "victim1", "victim2", "victim3", "victim4", "victim5", "victim6", "victim7", "victim8",
+        "victim9",
+    ];
+    // the first four land near the worst rounding boundaries for an
+    // offset of 1.
+    let deposits = [
+        1_000_001u128,
+        1_333_335,
+        1_666_668,
+        2_000_002,
+        50_000_001,
+        75_000_003,
+        100_000_007,
+        123_456_789,
+        200_000_001,
+    ];
+    let mut initial_balances = vec![Cw20Coin {
+        address: attacker.to_string(),
+        amount: Uint128::new(donation + 1),
+    }];
+    for (victim, deposit) in victims.iter().zip(deposits) {
+        initial_balances.push(Cw20Coin {
+            address: victim.to_string(),
+            amount: Uint128::new(deposit),
+        });
+    }
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(&mut app, initial_balances, None);
+
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        attacker,
+        Uint128::new(donation),
+    )
+    .unwrap();
+
+    for (victim, deposit) in victims.iter().zip(deposits) {
+        stake_tokens(
+            &mut app,
+            &staking_addr,
+            &cw20_addr,
+            mock_info(victim, &[]),
+            Uint128::new(deposit),
+        )
+        .unwrap();
+        app.update_block(next_block);
+    }
+    for (victim, deposit) in victims.iter().zip(deposits) {
+        // each victim keeps all but at most one unit of their deposit.
+        let value = query_staked_value(&app, &staking_addr, *victim);
+        assert!(value + Uint128::one() >= Uint128::new(deposit));
+    }
+
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    let attacker_final = get_balance(&app, &cw20_addr, attacker);
+    assert!(
+        attacker_final < Uint128::new(donation + 1),
+        "attacker started with {} and ended with {}",
+        donation + 1,
+        attacker_final,
+    );
+}
+
+/// An attacker who inflates the share price can only stop stakes
+/// smaller than one share price. A moderate stake made after a whale
+/// joined the pool is accepted and keeps its value. (A guard that
+/// rejected stakes losing over 1% to rounding would have turned this
+/// into a lockout for every stake under about 100 share prices.)
+#[test]
+fn test_moderate_stake_accepted_after_inflation() {
+    let attacker = ADDR1;
+    let whale = ADDR2;
+    let member = ADDR3;
+    // 100 whole tokens of a 6-decimal token.
+    let donation = 100_000_000u128;
+    let whale_stake = 10_000_000_000_000u128;
+    let member_stake = 4_000_000_000u128;
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: attacker.to_string(),
+                amount: Uint128::new(donation + 1),
+            },
+            Cw20Coin {
+                address: whale.to_string(),
+                amount: Uint128::new(whale_stake),
+            },
+            Cw20Coin {
+                address: member.to_string(),
+                amount: Uint128::new(member_stake + 1_000_000),
+            },
+        ],
+        None,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        attacker,
+        Uint128::new(donation),
+    )
+    .unwrap();
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(whale, &[]),
+        Uint128::new(whale_stake),
+    )
+    .unwrap();
+
+    // the share price is about 101 units, so the member's 4,000 tokens
+    // mint floor(4 * 10^9 * (T + 10^6) / (B + 10^6)) = 39,603,999
+    // shares, worth 3,999,999,938: less than one share price lost.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(member, &[]),
+        Uint128::new(member_stake),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, member),
+        Uint128::new(39_603_999)
+    );
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, member),
+        Uint128::new(3_999_999_938)
+    );
+
+    // a single whole token is accepted too: 9,900 shares worth
+    // 999,899 units.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(member, &[]),
+        Uint128::new(1_000_000),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, member),
+        Uint128::new(39_603_999 + 9_900)
+    );
+
+    // the attacker lost almost all of the donation to the virtual
+    // shares.
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        Uint128::one(),
+    )
+    .unwrap();
+    assert!(get_balance(&app, &cw20_addr, attacker) < Uint128::new(1_000));
+}
+
+/// The virtual offset is set from the token's decimals at instantiate:
+/// 10^decimals, capped at 10^6.
+#[test]
+fn test_virtual_offset_set_from_decimals() {
+    for (decimals, offset) in [(0u8, 1u128), (2, 100), (6, 1_000_000), (18, 1_000_000)] {
+        let mut app = mock_app();
+        let (staking_addr, _) = setup_test_case_with_decimals(&mut app, vec![], None, decimals);
+        assert_eq!(
+            query_virtual_offset(&app, &staking_addr),
+            Some(Uint128::new(offset)),
+            "decimals {}",
+            decimals
+        );
+    }
+}
+
+/// A contract that has not stored an offset (not yet migrated to this
+/// version) uses an offset of 1.
+#[test]
+fn test_unset_virtual_offset_is_one() {
+    let mut deps = mock_dependencies();
+    assert_eq!(
+        crate::state::load_virtual_offset(&deps.storage).unwrap(),
+        Uint128::one()
+    );
+    // 100 shares staked with 100 tokens of rewards: with offset 1
+    // they are worth floor(100 * 201 / 101) = 199.
+    let owner = Addr::unchecked(OWNER);
+    crate::state::STAKED_BALANCES
+        .save(&mut deps.storage, &owner, &Uint128::new(100), 1)
+        .unwrap();
+    crate::state::STAKED_TOTAL
+        .save(&mut deps.storage, &Uint128::new(100), 1)
+        .unwrap();
+    crate::state::BALANCE
+        .save(&mut deps.storage, &Uint128::new(200))
+        .unwrap();
+    let res =
+        crate::contract::query_staked_value(deps.as_ref(), mock_env(), OWNER.to_string()).unwrap();
+    assert_eq!(res.value, Uint128::new(199));
+}
+
+/// With a 6-decimal token and realistic amounts, the 10^6 virtual
+/// shares only take a small cut of rewards, and auto-compounding works
+/// as before.
+#[test]
+fn test_rewards_with_six_decimals() {
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(200_000_000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(100_000_000),
+            },
+        ],
+        None,
+    );
+    // 100 whole tokens staked, then 100 whole tokens of rewards.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100_000_000),
+    )
+    .unwrap();
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR1,
+        Uint128::new(100_000_000),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    // floor(10^8 * (2 * 10^8 + 10^6) / (10^8 + 10^6)) = 199,009,900:
+    // the virtual shares keep about 1% of the 100 tokens of rewards
+    // (about 0.5% of the 200-token pool).
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR1),
+        Uint128::new(199_009_900)
+    );
+
+    // a second staker buys in at the current share price and keeps
+    // their stake's value, up to rounding.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(100_000_000),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::new(50_248_756)
+    );
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR2),
+        Uint128::new(99_999_999)
+    );
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(50_248_756),
+    )
+    .unwrap();
+    assert_eq!(
+        get_balance(&app, &cw20_addr, ADDR2),
+        Uint128::new(99_999_999)
     );
 }
