@@ -3491,3 +3491,116 @@ fn test_approve_with_failed_proposal_creation_rejects() {
     let deposit = get_deposit_info(&app, pre_propose, 1);
     assert_eq!(deposit.proposer, Addr::unchecked("ekez"));
 }
+
+fn set_version_v250(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.5.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+fn set_version_v2_99(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.99.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+/// Stores code that only sets the stored contract version when migrated to,
+/// to make a deployed contract look like an older or newer release.
+fn store_version_setter(
+    app: &mut App,
+    migrate: fn(
+        cosmwasm_std::DepsMut,
+        cosmwasm_std::Env,
+        cosmwasm_std::Empty,
+    ) -> cosmwasm_std::StdResult<cosmwasm_std::Response>,
+) -> u64 {
+    app.store_code(Box::new(
+        cw_multi_test::ContractWrapper::new(execute, instantiate, query).with_migrate(migrate),
+    ))
+}
+
+#[test]
+fn test_migrate_from_compatible() {
+    let mut app = App::default();
+    let DefaultTestSetup {
+        core_addr,
+        pre_propose,
+        ..
+    } = setup_default_test(&mut app, None, false);
+    let latest_code_id = app.store_code(dao_pre_propose_approval_single_contract());
+    let v250_code_id = store_version_setter(&mut app, set_version_v250);
+    let v2_99_code_id = store_version_setter(&mut app, set_version_v2_99);
+    let approval_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+
+    // Make the deployed contract look like a v2.5.0 release, then migrate it
+    // to the latest code.
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+    assert_eq!(get_info(&app, pre_propose.clone()).info.version, "2.5.0");
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+    let info = get_info(&app, pre_propose.clone()).info;
+    assert_eq!(info.contract, CONTRACT_NAME);
+    assert_eq!(info.version, CONTRACT_VERSION);
+
+    // The state is kept: the pending proposal and the approver are unchanged.
+    let proposal: Proposal = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Proposal { id: approval_id },
+            },
+        )
+        .unwrap();
+    assert_eq!(proposal.status, ApprovalProposalStatus::Pending {});
+    let approver: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose.clone(),
+            &QueryMsg::QueryExtension {
+                msg: QueryExt::Approver {},
+            },
+        )
+        .unwrap();
+    assert_eq!(approver, Addr::unchecked("approver"));
+
+    // A downgrade is refused.
+    app.migrate_contract(
+        core_addr.clone(),
+        pre_propose.clone(),
+        &cosmwasm_std::Empty {},
+        v2_99_code_id,
+    )
+    .unwrap();
+    let err: PreProposeError = app
+        .migrate_contract(
+            core_addr,
+            pre_propose,
+            &MigrateMsg::FromCompatible {},
+            latest_code_id,
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert!(
+        matches!(err, PreProposeError::CannotMigrateVersion { .. }),
+        "{err}"
+    );
+}

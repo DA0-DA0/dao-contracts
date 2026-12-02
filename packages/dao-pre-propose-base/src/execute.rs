@@ -656,9 +656,55 @@ where
                     .add_attribute("from", version)
                     .add_attribute("to", CONTRACT_VERSION))
             }
+            MigrateMsg::FromCompatible {} => {
+                let ContractVersion { version, .. } = get_contract_version(deps.storage)?;
+                check_compatible_version(&version, CONTRACT_VERSION)?;
+
+                set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+
+                Ok(Response::default()
+                    .add_attribute("action", "migrate")
+                    .add_attribute("from", version)
+                    .add_attribute("to", CONTRACT_VERSION))
+            }
             MigrateMsg::Extension { .. } => Err(PreProposeError::Std(StdError::generic_err(
                 "not implemented",
             ))),
         }
     }
+}
+
+/// The first version with the current state layout. Contracts before this
+/// version must migrate with `FromUnderV250`.
+const MIN_COMPATIBLE_VERSION: &str = "2.5.0";
+
+/// Errors unless a contract at version `actual` can be migrated to `current`
+/// without changing its state: both must share a major version, `actual` must
+/// be at least `MIN_COMPATIBLE_VERSION`, and `actual` must not be newer than
+/// `current`. Migrating to the same version is allowed.
+pub(crate) fn check_compatible_version(actual: &str, current: &str) -> Result<(), PreProposeError> {
+    let current_version =
+        Version::parse(current).map_err(|e| StdError::generic_err(e.to_string()))?;
+    let min_version = Version::parse(MIN_COMPATIBLE_VERSION).unwrap();
+    let required = format!(
+        ">={MIN_COMPATIBLE_VERSION}, <={current}, major version {}",
+        current_version.major
+    );
+
+    let compatible = match Version::parse(actual) {
+        Ok(actual_version) => {
+            actual_version.major == current_version.major
+                && actual_version >= min_version
+                && actual_version <= current_version
+        }
+        Err(_) => false,
+    };
+
+    if !compatible {
+        return Err(PreProposeError::CannotMigrateVersion {
+            required,
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
 }

@@ -1991,6 +1991,20 @@
         "additionalProperties": false
       },
       {
+        "description": "Migrate from any version from v2.5.0 up to the new version, within the same major version. The stored state is kept as is, so this only updates the contract version. Downgrades and other major versions are refused, and versions before v2.5.0 must use `FromUnderV250`.",
+        "type": "object",
+        "required": [
+          "from_compatible"
+        ],
+        "properties": {
+          "from_compatible": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
         "type": "object",
         "required": [
           "extension"

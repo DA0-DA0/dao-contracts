@@ -2177,3 +2177,132 @@ fn test_proposal_completed_hook_never_errors() {
         }
     );
 }
+
+fn set_version_v250(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.5.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+fn set_version_v2_99(
+    deps: cosmwasm_std::DepsMut,
+    _env: cosmwasm_std::Env,
+    _msg: cosmwasm_std::Empty,
+) -> cosmwasm_std::StdResult<cosmwasm_std::Response> {
+    cw2::set_contract_version(deps.storage, CONTRACT_NAME, "2.99.0")?;
+    Ok(cosmwasm_std::Response::default())
+}
+
+/// Stores code that only sets the stored contract version when migrated to,
+/// to make a deployed contract look like an older or newer release.
+fn store_version_setter(
+    app: &mut App,
+    migrate: fn(
+        cosmwasm_std::DepsMut,
+        cosmwasm_std::Env,
+        cosmwasm_std::Empty,
+    ) -> cosmwasm_std::StdResult<cosmwasm_std::Response>,
+) -> u64 {
+    app.store_code(Box::new(
+        cw_multi_test::ContractWrapper::new(
+            crate::contract::execute,
+            crate::contract::instantiate,
+            crate::contract::query,
+        )
+        .with_migrate(migrate),
+    ))
+}
+
+#[test]
+fn test_migrate_from_compatible() {
+    let mut app = App::default();
+    // Keeps contract addresses in line with the approver address constant.
+    let _ = instantiate_cw20_base_default(&mut app);
+    let DefaultTestSetup {
+        pre_propose,
+        approver_core_addr,
+        proposal_single_approver,
+        pre_propose_approver,
+        ..
+    } = setup_default_test(&mut app, None, false);
+    let latest_code_id = app.store_code(dao_pre_propose_approver_contract());
+    let v250_code_id = store_version_setter(&mut app, set_version_v250);
+    let v2_99_code_id = store_version_setter(&mut app, set_version_v2_99);
+    let approval_id = make_pre_proposal(&mut app, pre_propose.clone(), "ekez", &[]);
+    let approver_proposal_id = get_latest_proposal_id(&app, proposal_single_approver);
+
+    // Make the deployed contract look like a v2.5.0 release, then migrate it
+    // to the latest code.
+    app.migrate_contract(
+        approver_core_addr.clone(),
+        pre_propose_approver.clone(),
+        &cosmwasm_std::Empty {},
+        v250_code_id,
+    )
+    .unwrap();
+    assert_eq!(
+        get_info(&app, pre_propose_approver.clone()).info.version,
+        "2.5.0"
+    );
+    app.migrate_contract(
+        approver_core_addr.clone(),
+        pre_propose_approver.clone(),
+        &crate::msg::MigrateMsg::FromCompatible {},
+        latest_code_id,
+    )
+    .unwrap();
+    let info = get_info(&app, pre_propose_approver.clone()).info;
+    assert_eq!(info.contract, CONTRACT_NAME);
+    assert_eq!(info.version, CONTRACT_VERSION);
+
+    // The state is kept: the approval contract and the proposal ID mapping
+    // are unchanged.
+    let approval_contract: Addr = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose_approver.clone(),
+            &ApproverQueryMsg::QueryExtension {
+                msg: ApproverQueryExt::PreProposeApprovalContract {},
+            },
+        )
+        .unwrap();
+    assert_eq!(approval_contract, pre_propose);
+    let mapped: Option<u64> = app
+        .wrap()
+        .query_wasm_smart(
+            pre_propose_approver.clone(),
+            &ApproverQueryMsg::QueryExtension {
+                msg: ApproverQueryExt::PreProposeApprovalIdForApproverProposalId {
+                    id: approver_proposal_id,
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(mapped, Some(approval_id));
+
+    // A downgrade is refused.
+    app.migrate_contract(
+        approver_core_addr.clone(),
+        pre_propose_approver.clone(),
+        &cosmwasm_std::Empty {},
+        v2_99_code_id,
+    )
+    .unwrap();
+    let err: PreProposeError = app
+        .migrate_contract(
+            approver_core_addr,
+            pre_propose_approver,
+            &crate::msg::MigrateMsg::FromCompatible {},
+            latest_code_id,
+        )
+        .unwrap_err()
+        .downcast()
+        .unwrap();
+    assert!(
+        matches!(err, PreProposeError::CannotMigrateVersion { .. }),
+        "{err}"
+    );
+}

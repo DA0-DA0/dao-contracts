@@ -768,6 +768,9 @@ pub fn migrate(mut deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response
                 )?;
             }
         }
+        // The base migration checks the version. The state layout is
+        // unchanged, so there is nothing else to migrate.
+        MigrateMsg::FromCompatible {} => {}
         _ => {
             return Err(PreProposeError::Std(StdError::generic_err(
                 "not implemented",

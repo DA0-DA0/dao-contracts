@@ -159,6 +159,11 @@ where
         /// If not set, the current policy will remain.
         policy: Option<PreProposeSubmissionPolicy>,
     },
+    /// Migrate from any version from v2.5.0 up to the new version, within the
+    /// same major version. The stored state is kept as is, so this only
+    /// updates the contract version. Downgrades and other major versions are
+    /// refused, and versions before v2.5.0 must use `FromUnderV250`.
+    FromCompatible {},
     Extension {
         msg: MigrateExt,
     },
