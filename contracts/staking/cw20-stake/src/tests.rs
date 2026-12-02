@@ -2120,7 +2120,8 @@ fn test_rewards_with_six_decimals() {
     .unwrap();
     app.update_block(next_block);
     // floor(10^8 * (2 * 10^8 + 10^6) / (10^8 + 10^6)) = 199,009,900:
-    // the virtual shares keep about 0.5% of the rewards.
+    // the virtual shares keep about 1% of the 100 tokens of rewards
+    // (about 0.5% of the 200-token pool).
     assert_eq!(
         query_staked_value(&app, &staking_addr, ADDR1),
         Uint128::new(199_009_900)

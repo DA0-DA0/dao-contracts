@@ -546,11 +546,14 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
     // set the virtual offset used against share inflation from the
     // token's decimals. for an existing pool with rewards this moves
     // the share price by a rounding-sized amount: the virtual shares
-    // hold about offset / (staked_total + offset) of the rewards.
+    // hold about offset / (staked_total + offset) of the rewards. a pool
+    // with only a few base units staked but a large reward balance (the
+    // state an inflation attack leaves behind) hands most of those
+    // rewards to the locked virtual shares.
     let token_address = CONFIG.load(deps.storage)?.token_address;
     let token_info: TokenInfoResponse = deps
         .querier
-        .query_wasm_smart(&token_address, &cw20::Cw20QueryMsg::TokenInfo {})?;
+        .query_wasm_smart(token_address, &cw20::Cw20QueryMsg::TokenInfo {})?;
     VIRTUAL_OFFSET.save(
         deps.storage,
         &math::virtual_offset_for_decimals(token_info.decimals),

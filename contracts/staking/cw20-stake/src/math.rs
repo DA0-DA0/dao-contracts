@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(claimed, Uint128::new(99_999_999));
         // and the original staker's 100 tokens plus 100 tokens of
         // rewards are worth about 199 tokens, not 200: the virtual
-        // shares keep about 0.5%.
+        // shares keep about 1% of the rewards (0.5% of the pool).
         let original = amount_to_claim(staked + shares, balance + sent, staked, MAX_OFFSET);
         assert_eq!(original, Uint128::new(199_009_901));
     }
