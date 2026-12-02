@@ -16,10 +16,10 @@ use cw_vesting::msg::{
     ReceiveMsg as PayrollReceiveMsg,
 };
 use cw_vesting::vesting::Vest;
-use cw_vesting::CheckedDenom;
+use cw_vesting::{CheckedDenom, UncheckedDenom};
 
 use crate::error::ContractError;
-use crate::msg::{ExecuteMsg, InstantiateMsg, QueryMsg, ReceiveMsg};
+use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg, ReceiveMsg};
 use crate::state::{vesting_contracts, VestingContract, TMP_INSTANTIATOR_INFO, VESTING_CODE_ID};
 
 pub(crate) const CONTRACT_NAME: &str = "crates.io:cw-payroll-factory";
@@ -76,6 +76,20 @@ pub fn execute_receive_cw20(
 
     if TMP_INSTANTIATOR_INFO.may_load(deps.storage)?.is_some() {
         return Err(ContractError::Reentrancy);
+    }
+
+    // `receive_msg.sender` and `receive_msg.amount` can only be
+    // trusted if this message was sent by the cw20 contract being
+    // vested. Otherwise anyone could call `Receive` directly, claim
+    // to be the owner, and have the factory fund the vest from its
+    // own balance.
+    let ReceiveMsg::InstantiatePayrollContract {
+        ref instantiate_msg,
+        ..
+    } = msg;
+    match instantiate_msg.denom {
+        UncheckedDenom::Cw20(ref cw20) if deps.api.addr_validate(cw20)? == info.sender => {}
+        _ => return Err(ContractError::InvalidCw20Sender {}),
     }
 
     // Save instantiator info for use in reply (cw20 sender in this case)
@@ -288,6 +302,13 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Ownership {} => to_json_binary(&cw_ownable::get_ownership(deps.storage)?),
         QueryMsg::CodeId {} => to_json_binary(&VESTING_CODE_ID.load(deps.storage)?),
     }
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+    // Set contract to version to latest
+    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    Ok(Response::default())
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
