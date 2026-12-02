@@ -71,8 +71,11 @@ pub enum MigrateMsg {
     /// will remove the contract's current manager, and require a
     /// nomination -> acceptance flow for future ownership transfers.
     FromV1 {},
-    /// Migrates a v2 or later contract to this version. Only the stored
-    /// contract version changes.
+    /// Migrates a v2 or later contract to this version.
+    ///
+    /// Both migrations store the virtual share offset and, if nothing is
+    /// staked, send any reward balance left in the pool to the owner (or
+    /// leave it in place when there is no owner). See the README.
     FromCompatible {},
 }
 

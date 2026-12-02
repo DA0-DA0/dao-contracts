@@ -487,7 +487,7 @@ pub fn reply(deps: DepsMut, _env: Env, msg: Reply) -> Result<Response, ContractE
 }
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
+pub fn migrate(deps: DepsMut, env: Env, msg: MigrateMsg) -> Result<Response, ContractError> {
     use cw20_stake_v1 as v1;
 
     // Only v2 and later contracts store their config under the v2 key. A
@@ -553,7 +553,7 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
     let token_address = CONFIG.load(deps.storage)?.token_address;
     let token_info: TokenInfoResponse = deps
         .querier
-        .query_wasm_smart(token_address, &cw20::Cw20QueryMsg::TokenInfo {})?;
+        .query_wasm_smart(&token_address, &cw20::Cw20QueryMsg::TokenInfo {})?;
     VIRTUAL_OFFSET.save(
         deps.storage,
         &math::virtual_offset_for_decimals(token_info.decimals),
@@ -561,5 +561,67 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
-    Ok(Response::default())
+    return_unstaked_balance(deps, &env, &token_address)
+}
+
+/// Sends a reward balance held while nothing is staked to the owner,
+/// after starting a missing total staked and balance at zero.
+///
+/// earlier versions accepted `Fund` with nothing staked, leaving the
+/// pool with a balance but no shares. the first staker into that pool
+/// would be minted shares 1:1 and collect the whole balance. the owner
+/// of a DAO's staking contract is the DAO (`dao-voting-cw20-staked`
+/// instantiates it with the DAO as owner, and only the owner can hand
+/// ownership on), so the balance goes back to it.
+///
+/// with no owner there is no one to trust with the tokens, so the
+/// balance is left in place and only reported.
+///
+/// pending claims are not part of `BALANCE` (unstaking moves the
+/// claimed amount out of it), so this never moves tokens owed to
+/// unstakers. pools with anything staked are left alone.
+fn return_unstaked_balance(
+    deps: DepsMut,
+    env: &Env,
+    token_address: &Addr,
+) -> Result<Response, ContractError> {
+    // v1 only wrote these on first use, and this version expects them
+    // to exist (staking into a v1 pool that was never staked into would
+    // fail without it), so start them at zero.
+    let staked_total = match STAKED_TOTAL.may_load(deps.storage)? {
+        Some(total) => total,
+        None => {
+            STAKED_TOTAL.save(deps.storage, &Uint128::zero(), env.block.height)?;
+            Uint128::zero()
+        }
+    };
+    let balance = match BALANCE.may_load(deps.storage)? {
+        Some(balance) => balance,
+        None => {
+            BALANCE.save(deps.storage, &Uint128::zero())?;
+            Uint128::zero()
+        }
+    };
+    if !staked_total.is_zero() || balance.is_zero() {
+        return Ok(Response::default());
+    }
+
+    match cw_ownable::get_ownership(deps.storage)?.owner {
+        Some(owner) => {
+            BALANCE.save(deps.storage, &Uint128::zero())?;
+            let transfer = cosmwasm_std::WasmMsg::Execute {
+                contract_addr: token_address.to_string(),
+                msg: to_json_binary(&cw20::Cw20ExecuteMsg::Transfer {
+                    recipient: owner.to_string(),
+                    amount: balance,
+                })?,
+                funds: vec![],
+            };
+            Ok(Response::default()
+                .add_message(transfer)
+                .add_attribute("unstaked_balance_returned", balance)
+                .add_attribute("unstaked_balance_recipient", owner))
+        }
+        None => Ok(Response::default().add_attribute("unstaked_balance_kept", balance)),
+    }
 }

@@ -2158,3 +2158,263 @@ fn test_rewards_with_six_decimals() {
         Uint128::new(99_999_999)
     );
 }
+
+/// Instantiates a v1 staking contract owned by `owner` (admin `OWNER`)
+/// for a 6-decimal token, and stores the current code. returns
+/// `(staking, cw20, current_code_id)`.
+fn setup_v1_pool(
+    app: &mut App,
+    owner: Option<&str>,
+    unstaking_duration: Option<cw_utils_v1::Duration>,
+) -> (Addr, Addr, u64) {
+    let cw20_addr = instantiate_cw20(
+        app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(1000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1000),
+            },
+        ],
+    );
+    let v1_code = app.store_code(cw20_stake_v1_contract());
+    let current_code = app.store_code(cw20_stake_contract());
+    let staking = app
+        .instantiate_contract(
+            v1_code,
+            Addr::unchecked(OWNER),
+            &v1::msg::InstantiateMsg {
+                owner: owner.map(str::to_string),
+                manager: None,
+                token_address: cw20_addr.to_string(),
+                unstaking_duration,
+            },
+            &[],
+            "staking".to_string(),
+            Some(OWNER.to_string()),
+        )
+        .unwrap();
+    (staking, cw20_addr, current_code)
+}
+
+fn migrate_from_v1(app: &mut App, staking: &Addr, code_id: u64) -> AppResponse {
+    app.execute(
+        Addr::unchecked(OWNER),
+        WasmMsg::Migrate {
+            contract_addr: staking.to_string(),
+            new_code_id: code_id,
+            msg: to_json_binary(&MigrateMsg::FromV1 {}).unwrap(),
+        }
+        .into(),
+    )
+    .unwrap()
+}
+
+/// the value of `key` in the staking contract's wasm event, if any.
+fn wasm_attr(res: &AppResponse, staking: &Addr, key: &str) -> Option<String> {
+    res.events
+        .iter()
+        .filter(|e| {
+            e.ty == "wasm"
+                && e.attributes
+                    .iter()
+                    .any(|a| a.key == "_contract_address" && a.value == staking.as_str())
+        })
+        .flat_map(|e| e.attributes.iter())
+        .find(|a| a.key == key)
+        .map(|a| a.value.clone())
+}
+
+#[test]
+fn test_migrate_returns_unstaked_balance_to_owner() {
+    let mut app = mock_app();
+    let (staking, cw20_addr, code) = setup_v1_pool(&mut app, Some(OWNER), None);
+
+    // v1 accepted rewards while nothing was staked.
+    fund_tokens(&mut app, &staking, &cw20_addr, ADDR1, Uint128::new(100)).unwrap();
+    assert_eq!(query_total_value(&app, &staking), Uint128::new(100));
+
+    let res = migrate_from_v1(&mut app, &staking, code);
+    assert_eq!(
+        wasm_attr(&res, &staking, "unstaked_balance_returned"),
+        Some("100".to_string())
+    );
+    assert_eq!(
+        wasm_attr(&res, &staking, "unstaked_balance_recipient"),
+        Some(OWNER.to_string())
+    );
+    assert_eq!(get_balance(&app, &cw20_addr, OWNER), Uint128::new(100));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), Uint128::zero());
+    assert_eq!(query_total_value(&app, &staking), Uint128::zero());
+
+    // the next staker gets shares 1:1 and can only take out what they
+    // put in.
+    stake_tokens(
+        &mut app,
+        &staking,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking, ADDR2),
+        Uint128::new(500)
+    );
+    assert_eq!(query_staked_value(&app, &staking, ADDR2), Uint128::new(500));
+    unstake_tokens(&mut app, &staking, mock_info(ADDR2, &[]), Uint128::new(500)).unwrap();
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(1000));
+}
+
+#[test]
+fn test_migrate_keeps_balance_with_stakers() {
+    let mut app = mock_app();
+    let (staking, cw20_addr, code) = setup_v1_pool(&mut app, Some(OWNER), None);
+
+    stake_tokens(
+        &mut app,
+        &staking,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    fund_tokens(&mut app, &staking, &cw20_addr, ADDR1, Uint128::new(50)).unwrap();
+    app.update_block(next_block);
+
+    let res = migrate_from_v1(&mut app, &staking, code);
+    assert_eq!(wasm_attr(&res, &staking, "unstaked_balance_returned"), None);
+    assert_eq!(wasm_attr(&res, &staking, "unstaked_balance_kept"), None);
+    assert_eq!(get_balance(&app, &cw20_addr, OWNER), Uint128::zero());
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), Uint128::new(150));
+    assert_eq!(query_total_value(&app, &staking), Uint128::new(150));
+    assert_eq!(query_total_staked(&app, &staking), Uint128::new(100));
+}
+
+#[test]
+fn test_migrate_without_owner_keeps_unstaked_balance() {
+    let mut app = mock_app();
+    let (staking, cw20_addr, code) = setup_v1_pool(&mut app, None, None);
+    fund_tokens(&mut app, &staking, &cw20_addr, ADDR1, Uint128::new(100)).unwrap();
+
+    let res = migrate_from_v1(&mut app, &staking, code);
+    assert_eq!(query_owner(&app, &staking).owner, None);
+    assert_eq!(
+        wasm_attr(&res, &staking, "unstaked_balance_kept"),
+        Some("100".to_string())
+    );
+    assert_eq!(wasm_attr(&res, &staking, "unstaked_balance_returned"), None);
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), Uint128::new(100));
+    assert_eq!(query_total_value(&app, &staking), Uint128::new(100));
+}
+
+#[test]
+fn test_migrate_returning_unstaked_balance_preserves_claims() {
+    let mut app = mock_app();
+    let (staking, cw20_addr, code) = setup_v1_pool(
+        &mut app,
+        Some(OWNER),
+        Some(cw_utils_v1::Duration::Height(5)),
+    );
+
+    // ADDR2 leaves the pool with a pending claim, then rewards arrive
+    // while nothing is staked.
+    stake_tokens(
+        &mut app,
+        &staking,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    unstake_tokens(&mut app, &staking, mock_info(ADDR2, &[]), Uint128::new(100)).unwrap();
+    fund_tokens(&mut app, &staking, &cw20_addr, ADDR1, Uint128::new(40)).unwrap();
+    assert_eq!(query_total_value(&app, &staking), Uint128::new(40));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), Uint128::new(140));
+
+    let res = migrate_from_v1(&mut app, &staking, code);
+    assert_eq!(
+        wasm_attr(&res, &staking, "unstaked_balance_returned"),
+        Some("40".to_string())
+    );
+    assert_eq!(get_balance(&app, &cw20_addr, OWNER), Uint128::new(40));
+
+    // only the claim is left, and the contract still holds all of it.
+    let claimed: Uint128 = query_claims(&app, &staking, ADDR2)
+        .iter()
+        .map(|c| c.amount)
+        .sum();
+    assert_eq!(claimed, Uint128::new(100));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), claimed);
+
+    app.update_block(|b| b.height += 5);
+    claim_tokens(&mut app, &staking, mock_info(ADDR2, &[])).unwrap();
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(1000));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking), Uint128::zero());
+}
+
+#[test]
+fn test_migrate_from_compatible_returns_unstaked_balance() {
+    let height = mock_env().block.height;
+
+    // nothing staked: the balance goes to the owner.
+    let mut deps = mock_dependencies();
+    seed_v2_contract(&mut deps.storage, &deps.api, "2.7.0", None);
+    mock_token_info(&mut deps, 6);
+    crate::state::STAKED_TOTAL
+        .save(&mut deps.storage, &Uint128::zero(), height)
+        .unwrap();
+    crate::state::BALANCE
+        .save(&mut deps.storage, &Uint128::new(70))
+        .unwrap();
+    let res =
+        crate::contract::migrate(deps.as_mut(), mock_env(), MigrateMsg::FromCompatible {}).unwrap();
+    assert_eq!(
+        res.messages.into_iter().map(|m| m.msg).collect::<Vec<_>>(),
+        vec![WasmMsg::Execute {
+            contract_addr: "token".to_string(),
+            msg: to_json_binary(&cw20::Cw20ExecuteMsg::Transfer {
+                recipient: OWNER.to_string(),
+                amount: Uint128::new(70),
+            })
+            .unwrap(),
+            funds: vec![],
+        }
+        .into()]
+    );
+    assert_eq!(
+        res.attributes,
+        vec![
+            attr("unstaked_balance_returned", "70"),
+            attr("unstaked_balance_recipient", OWNER),
+        ]
+    );
+    assert_eq!(
+        crate::state::BALANCE.load(&deps.storage).unwrap(),
+        Uint128::zero()
+    );
+
+    // something staked: nothing moves.
+    let mut deps = mock_dependencies();
+    seed_v2_contract(&mut deps.storage, &deps.api, "2.7.0", None);
+    mock_token_info(&mut deps, 6);
+    crate::state::STAKED_TOTAL
+        .save(&mut deps.storage, &Uint128::new(1), height)
+        .unwrap();
+    crate::state::BALANCE
+        .save(&mut deps.storage, &Uint128::new(70))
+        .unwrap();
+    let res =
+        crate::contract::migrate(deps.as_mut(), mock_env(), MigrateMsg::FromCompatible {}).unwrap();
+    assert!(res.messages.is_empty());
+    assert!(res.attributes.is_empty());
+    assert_eq!(
+        crate::state::BALANCE.load(&deps.storage).unwrap(),
+        Uint128::new(70)
+    );
+}
