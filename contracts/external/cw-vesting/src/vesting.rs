@@ -187,7 +187,10 @@ impl<'a> Payment<'a> {
         let staked = self.staking.total_staked(storage, t)?;
 
         let liquid = self.liquid(vesting, staked);
-        let claimable = (vesting.vested(t) - vesting.claimed).saturating_sub(vesting.slashed);
+        let claimable = vesting
+            .vested(t)
+            .saturating_sub(vesting.claimed)
+            .saturating_sub(vesting.slashed);
         Ok(min(liquid, claimable))
     }
 

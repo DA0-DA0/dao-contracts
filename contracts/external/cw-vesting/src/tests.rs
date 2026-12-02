@@ -949,3 +949,44 @@ fn test_cancel_over_delegated_vest_does_not_panic() {
         Uint128::zero()
     );
 }
+
+/// Querying `Distributable` at a time before the last claim, when
+/// less had vested than has since been claimed, must not underflow.
+#[test]
+fn test_distributable_at_past_time_does_not_panic() {
+    let env = mock_env;
+    let mut deps = mock_dependencies();
+    let deps = deps.as_mut();
+    let start = env().block.time;
+    PAYMENT
+        .initialize(
+            deps.storage,
+            VestInit {
+                total: Uint128::new(100),
+                schedule: Schedule::SaturatingLinear,
+                start_time: start,
+                duration_seconds: 100,
+                denom: CheckedDenom::Native(NATIVE_DENOM.to_string()),
+                recipient: Addr::unchecked("recipient"),
+                title: "title".to_string(),
+                description: None,
+            },
+        )
+        .unwrap();
+    PAYMENT.set_funded(deps.storage).unwrap();
+
+    // Claim 50 tokens halfway through the vest.
+    PAYMENT
+        .distribute(deps.storage, start.plus_seconds(50), None)
+        .unwrap();
+
+    // At a quarter of the way through only 25 had vested, which is
+    // less than the 50 claimed, so nothing is distributable.
+    let vest = PAYMENT.get_vest(deps.storage).unwrap();
+    assert_eq!(
+        PAYMENT
+            .distributable(deps.storage, &vest, start.plus_seconds(25))
+            .unwrap(),
+        Uint128::zero()
+    );
+}

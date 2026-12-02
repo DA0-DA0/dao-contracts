@@ -232,7 +232,8 @@ pub fn cw_vesting_contract() -> Box<dyn Contract<Empty>> {
         cw_vesting::contract::execute,
         cw_vesting::contract::instantiate,
         cw_vesting::contract::query,
-    );
+    )
+    .with_migrate(cw_vesting::contract::migrate);
     Box::new(contract)
 }
 
