@@ -1375,12 +1375,25 @@ fn fund_tokens(
     app.execute_contract(Addr::unchecked(sender), cw20_addr.clone(), &msg, &[])
 }
 
-/// Runs the first-depositor share inflation attack: the attacker
-/// stakes 1 unit into an empty pool, donates `donation` with `Fund`,
-/// the victim stakes `deposit`, and the attacker unstakes their single
-/// share. Returns the attacker's token balance before and after, and
-/// the shares the victim received.
-fn run_inflation_attack(donation: u128, deposit: u128) -> (Uint128, Uint128, Uint128) {
+/// Outcome of `run_inflation_attack`.
+struct InflationAttackResult {
+    attacker_initial: Uint128,
+    attacker_final: Uint128,
+    victim_shares: Uint128,
+    victim_final: Uint128,
+}
+
+/// Runs the first-depositor share inflation attack, including the
+/// attempt to recover the donation through the empty pool:
+///
+/// 1. the attacker stakes 1 unit into an empty pool and donates
+///    `donation` with `Fund`.
+/// 2. the victim stakes `deposit`.
+/// 3. the victim unstakes everything (if they got any shares), then
+///    the attacker unstakes their single share, emptying the pool.
+/// 4. the attacker stakes all of their tokens into the empty pool and
+///    unstakes them again, to collect anything left in the pool.
+fn run_inflation_attack(donation: u128, deposit: u128) -> InflationAttackResult {
     let attacker = ADDR1;
     let victim = ADDR2;
     let mut app = mock_app();
@@ -1429,6 +1442,15 @@ fn run_inflation_attack(donation: u128, deposit: u128) -> (Uint128, Uint128, Uin
     app.update_block(next_block);
     let victim_shares = query_staked_balance(&app, &staking_addr, victim);
 
+    if !victim_shares.is_zero() {
+        unstake_tokens(
+            &mut app,
+            &staking_addr,
+            mock_info(victim, &[]),
+            victim_shares,
+        )
+        .unwrap();
+    }
     unstake_tokens(
         &mut app,
         &staking_addr,
@@ -1436,34 +1458,161 @@ fn run_inflation_attack(donation: u128, deposit: u128) -> (Uint128, Uint128, Uin
         Uint128::one(),
     )
     .unwrap();
-    let attacker_final = get_balance(&app, &cw20_addr, attacker);
+    app.update_block(next_block);
 
-    (attacker_initial, attacker_final, victim_shares)
+    // re-enter the now empty pool and exit again.
+    let attacker_tokens = get_balance(&app, &cw20_addr, attacker);
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(attacker, &[]),
+        attacker_tokens,
+    )
+    .unwrap();
+    app.update_block(next_block);
+    let attacker_shares = query_staked_balance(&app, &staking_addr, attacker);
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(attacker, &[]),
+        attacker_shares,
+    )
+    .unwrap();
+
+    InflationAttackResult {
+        attacker_initial,
+        attacker_final: get_balance(&app, &cw20_addr, attacker),
+        victim_shares,
+        victim_final: get_balance(&app, &cw20_addr, victim),
+    }
 }
 
 /// Regression test for the first-depositor share inflation attack.
 /// Without a defence the victim's deposit mints 0 shares (D <= S) or
 /// rounds down to a handful of shares (D = 1.9S), and the attacker's
-/// single share redeems the victim's tokens.
+/// single share redeems the victim's tokens. The attacker must also
+/// not be able to recover their donation by re-entering the pool
+/// after it empties.
 #[test]
 fn test_first_depositor_inflation_attack_is_unprofitable() {
     let donation = 1_000_000u128;
     for deposit in [donation, donation * 19 / 10] {
-        let (attacker_initial, attacker_final, victim_shares) =
-            run_inflation_attack(donation, deposit);
+        let result = run_inflation_attack(donation, deposit);
         assert!(
-            attacker_final < attacker_initial,
+            result.attacker_final < result.attacker_initial,
             "attack profitable with deposit {}: attacker started with {} and ended with {}",
             deposit,
-            attacker_initial,
-            attacker_final,
+            result.attacker_initial,
+            result.attacker_final,
         );
         assert!(
-            !victim_shares.is_zero(),
+            !result.victim_shares.is_zero(),
             "victim received no shares for deposit {}",
             deposit,
         );
+        // rounding can still cost the victim, but never more than it
+        // costs the attacker: this is griefing, not theft.
+        let attacker_loss = result.attacker_initial - result.attacker_final;
+        let victim_loss = Uint128::new(deposit) - result.victim_final;
+        assert!(
+            victim_loss <= attacker_loss,
+            "victim lost {} but attacker only lost {} with deposit {}",
+            victim_loss,
+            attacker_loss,
+            deposit,
+        );
     }
+}
+
+/// When the last staker leaves, what remains in the pool (the value
+/// held by the virtual share) is no longer tracked, so the next staker
+/// into the empty pool can not collect it.
+#[test]
+fn test_leftover_balance_not_captured_after_full_exit() {
+    let mut app = mock_app();
+    let (staking_addr, cw20_addr) = setup_test_case(
+        &mut app,
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(1000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1000),
+            },
+        ],
+        None,
+    );
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    // rewards from a non-staker.
+    fund_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        ADDR2,
+        Uint128::new(100),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    // floor(100 * 201 / 101) = 199
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR1),
+        Uint128::new(199)
+    );
+
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR1, &[]),
+        Uint128::new(100),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR1), Uint128::new(1099));
+    // the 1 token left belongs to the virtual share. it stays in the
+    // contract but is no longer counted.
+    assert_eq!(get_balance(&app, &cw20_addr, &staking_addr), Uint128::one());
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::zero());
+
+    // a new staker into the empty pool gets shares 1:1 and can only
+    // take back what they put in.
+    stake_tokens(
+        &mut app,
+        &staking_addr,
+        &cw20_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    app.update_block(next_block);
+    assert_eq!(
+        query_staked_balance(&app, &staking_addr, ADDR2),
+        Uint128::new(500)
+    );
+    assert_eq!(
+        query_staked_value(&app, &staking_addr, ADDR2),
+        Uint128::new(500)
+    );
+    assert_eq!(query_total_value(&app, &staking_addr), Uint128::new(500));
+    unstake_tokens(
+        &mut app,
+        &staking_addr,
+        mock_info(ADDR2, &[]),
+        Uint128::new(500),
+    )
+    .unwrap();
+    assert_eq!(get_balance(&app, &cw20_addr, ADDR2), Uint128::new(900));
+    assert_eq!(get_balance(&app, &cw20_addr, &staking_addr), Uint128::one());
 }
 
 #[test]
@@ -1530,10 +1679,16 @@ fn test_fund_rejected_while_nothing_staked() {
     let mut app = mock_app();
     let (staking_addr, cw20_addr) = setup_test_case(
         &mut app,
-        vec![Cw20Coin {
-            address: ADDR1.to_string(),
-            amount: Uint128::new(1000),
-        }],
+        vec![
+            Cw20Coin {
+                address: ADDR1.to_string(),
+                amount: Uint128::new(1000),
+            },
+            Cw20Coin {
+                address: ADDR2.to_string(),
+                amount: Uint128::new(1000),
+            },
+        ],
         None,
     );
 
@@ -1550,7 +1705,8 @@ fn test_fund_rejected_while_nothing_staked() {
     .unwrap();
     assert_eq!(err, ContractError::FundWhileNothingStaked {});
 
-    // funding works once something is staked, from any sender.
+    // funding works once something is staked, including from an
+    // address that has not staked.
     stake_tokens(
         &mut app,
         &staking_addr,
@@ -1563,7 +1719,7 @@ fn test_fund_rejected_while_nothing_staked() {
         &mut app,
         &staking_addr,
         &cw20_addr,
-        ADDR1,
+        ADDR2,
         Uint128::new(100),
     )
     .unwrap();

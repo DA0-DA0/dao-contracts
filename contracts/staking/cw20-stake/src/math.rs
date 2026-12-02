@@ -12,7 +12,14 @@ use cosmwasm_std::{Uint128, Uint256};
 /// shares, then redeem those deposits with their own share. With the
 /// offset, the virtual share owns part of every donation, so the
 /// attacker loses at least as much to the virtual share as rounding
-/// can take from a victim, and the attack is unprofitable.
+/// can take from a victim, and the attack is unprofitable. victims can
+/// still lose up to about one inflated share's price to rounding, so
+/// the attack remains possible as griefing, but not as theft.
+///
+/// The virtual share's value must never be withdrawable, or the
+/// attacker could recover it. When the last staker unstakes,
+/// `execute_unstake` resets BALANCE to zero, leaving that value locked
+/// in the contract and out of the next staker's reach.
 ///
 /// Shares and tokens use the same offset so a pool without rewards
 /// still mints shares 1:1 with tokens. Because it is applied in the
@@ -37,9 +44,10 @@ pub(crate) const VIRTUAL_OFFSET: u128 = 1;
 pub(crate) fn amount_to_stake(staked_total: Uint128, balance: Uint128, sent: Uint128) -> Uint128 {
     if staked_total.is_zero() {
         // nothing is staked, so mint shares 1:1. `Fund` is rejected
-        // while nothing is staked, so any tokens left in the contract
-        // here are rounding dust (or rewards funded before that check
-        // existed), and they go to the stakers who arrive.
+        // while nothing is staked, and unstaking the last share resets
+        // BALANCE to zero, so balance is zero here unless the pool was
+        // funded while empty before those checks existed. in that case
+        // the first staker receives that balance, as before.
         sent
     } else {
         let offset = Uint256::from(VIRTUAL_OFFSET);
@@ -240,9 +248,10 @@ mod tests {
     }
 
     #[test]
-    fn test_attacker_loses_half_of_donation() {
-        // with one virtual share, a lone staker who donates S can only
-        // redeem about half of it.
+    fn test_virtual_share_holds_half_of_lone_donation() {
+        // a lone staker of 1 who donates S can only claim about half
+        // of it. the rest belongs to the virtual share, and is locked
+        // when the pool empties (see `execute_unstake`).
         let s = 1_000_000u128;
         let claim = amount_to_claim(Uint128::new(1), Uint128::new(s + 1), Uint128::new(1));
         assert_eq!(claim, Uint128::new((s + 2) / 2));

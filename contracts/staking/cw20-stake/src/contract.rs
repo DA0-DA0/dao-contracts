@@ -187,7 +187,8 @@ pub fn execute_unstake(
     let config = CONFIG.load(deps.storage)?;
     let balance = BALANCE.load(deps.storage)?;
     let staked_total = STAKED_TOTAL.load(deps.storage)?;
-    // invariant checks for amount_to_claim
+    // `amount <= staked_total` is the invariant `amount_to_claim`
+    // needs. the other two checks guard behaviour.
     if staked_total.is_zero() {
         return Err(ContractError::NothingStaked {});
     }
@@ -212,12 +213,19 @@ pub fn execute_unstake(
             Ok(total.unwrap().checked_sub(amount)?)
         },
     )?;
-    BALANCE.save(
-        deps.storage,
-        &balance
+    let new_balance = if amount == staked_total {
+        // the last stake has left. whatever remains is the value held
+        // by the virtual share (see `math::VIRTUAL_OFFSET`). stop
+        // tracking it so it stays locked in the contract. otherwise the
+        // next staker into the empty pool, minted 1:1, would collect
+        // it, and an inflation attacker could recover their donation.
+        Uint128::zero()
+    } else {
+        balance
             .checked_sub(amount_to_claim)
-            .map_err(StdError::overflow)?,
-    )?;
+            .map_err(StdError::overflow)?
+    };
+    BALANCE.save(deps.storage, &new_balance)?;
     let hook_msgs = unstake_hook_msgs(HOOKS, deps.storage, info.sender.clone(), amount)?;
     match config.unstaking_duration {
         None => {
