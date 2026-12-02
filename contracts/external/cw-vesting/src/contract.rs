@@ -15,12 +15,12 @@ use cw_ownable::OwnershipError;
 use cw_utils::{must_pay, nonpayable};
 
 use crate::error::ContractError;
-use crate::msg::{ExecuteMsg, InstantiateMsg, QueryMsg, ReceiveMsg};
+use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg, ReceiveMsg};
 use crate::state::{PAYMENT, UNBONDING_DURATION_SECONDS};
 use crate::vesting::{Status, VestInit};
 
-const CONTRACT_NAME: &str = "crates.io:cw-vesting";
-const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CONTRACT_NAME: &str = "crates.io:cw-vesting";
+pub const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn instantiate(
@@ -267,6 +267,17 @@ pub fn execute_delegate(
         return Err(ContractError::NotStakeable);
     }
 
+    // Only the vest's own liquid funds may be delegated. Delegating
+    // more (for example tokens sent directly to the contract) would
+    // let staked exceed what the vest accounts for.
+    let liquid = PAYMENT.delegatable(deps.storage, &vest, env.block.time)?;
+    if amount.is_zero() || amount > liquid {
+        return Err(ContractError::InvalidDelegation {
+            request: amount,
+            liquid,
+        });
+    }
+
     PAYMENT.on_delegate(deps.storage, env.block.time, validator.clone(), amount)?;
 
     let msg = StakingMsg::Delegate {
@@ -481,4 +492,11 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::TotalToVest {} => to_json_binary(&PAYMENT.get_vest(deps.storage)?.total()),
         QueryMsg::VestDuration {} => to_json_binary(&PAYMENT.duration(deps.storage)?),
     }
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
+    // Set contract to version to latest
+    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    Ok(Response::default())
 }

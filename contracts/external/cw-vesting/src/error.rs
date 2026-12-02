@@ -79,6 +79,9 @@ pub enum ContractError {
         claimable: Uint128,
     },
 
+    #[error("delegation must be <= liquid vest funds and > 0. !(0 < {request} <= {liquid})")]
+    InvalidDelegation { request: Uint128, liquid: Uint128 },
+
     #[error("can't register a slash event occuring in the future")]
     FutureSlash,
 }

@@ -38,6 +38,20 @@ How do we know our requirements have been met?
   `test_slash_during_unbonding` and `test_redelegation` in the suite
   tests.
 
+## Delegation bound
+
+`Delegate` is limited to the vest's liquid funds,
+$total - claimed(t) - staked(t) - slashed(t)$. Without this bound the
+receiver could send extra tokens to the contract and delegate more
+than the vest holds, which makes $staked(t)$ exceed what the vest
+accounts for. $liquid(t)$ would then underflow and `Cancel`,
+`Distribute` and the `Distributable` query would all fail, leaving
+the owner unable to cancel. As a second line of defence, $liquid(t)$
+and cancellation use saturating arithmetic so that a vest which is
+already over-delegated can still be cancelled after a migration. See
+`test_over_delegation_rejected_and_cancel_works` and
+`test_cancel_over_delegated_vest_does_not_panic` in `src/tests.rs`.
+
 ## Slashing
 
 Slashing can happen while tokens are staked to a validator, or while
