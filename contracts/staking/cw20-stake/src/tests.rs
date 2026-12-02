@@ -1389,11 +1389,17 @@ struct InflationAttackResult {
 /// 1. the attacker stakes 1 unit into an empty pool and donates
 ///    `donation` with `Fund`.
 /// 2. the victim stakes `deposit`.
-/// 3. the victim unstakes everything (if they got any shares), then
-///    the attacker unstakes their single share, emptying the pool.
+/// 3. both exit, emptying the pool. if `attacker_exits_first`, the
+///    attacker unstakes their single share before the victim leaves
+///    (front-running the victim's exit). otherwise the victim leaves
+///    first.
 /// 4. the attacker stakes all of their tokens into the empty pool and
 ///    unstakes them again, to collect anything left in the pool.
-fn run_inflation_attack(donation: u128, deposit: u128) -> InflationAttackResult {
+fn run_inflation_attack(
+    donation: u128,
+    deposit: u128,
+    attacker_exits_first: bool,
+) -> InflationAttackResult {
     let attacker = ADDR1;
     let victim = ADDR2;
     let mut app = mock_app();
@@ -1442,23 +1448,23 @@ fn run_inflation_attack(donation: u128, deposit: u128) -> InflationAttackResult 
     app.update_block(next_block);
     let victim_shares = query_staked_balance(&app, &staking_addr, victim);
 
-    if !victim_shares.is_zero() {
-        unstake_tokens(
-            &mut app,
-            &staking_addr,
-            mock_info(victim, &[]),
-            victim_shares,
-        )
-        .unwrap();
+    let victim_exit = |app: &mut App| {
+        if !victim_shares.is_zero() {
+            unstake_tokens(app, &staking_addr, mock_info(victim, &[]), victim_shares).unwrap();
+        }
+    };
+    let attacker_exit = |app: &mut App| {
+        unstake_tokens(app, &staking_addr, mock_info(attacker, &[]), Uint128::one()).unwrap();
+    };
+    if attacker_exits_first {
+        attacker_exit(&mut app);
+        victim_exit(&mut app);
+    } else {
+        victim_exit(&mut app);
+        attacker_exit(&mut app);
     }
-    unstake_tokens(
-        &mut app,
-        &staking_addr,
-        mock_info(attacker, &[]),
-        Uint128::one(),
-    )
-    .unwrap();
     app.update_block(next_block);
+    assert_eq!(query_total_staked(&app, &staking_addr), Uint128::zero());
 
     // re-enter the now empty pool and exit again.
     let attacker_tokens = get_balance(&app, &cw20_addr, attacker);
@@ -1497,12 +1503,19 @@ fn run_inflation_attack(donation: u128, deposit: u128) -> InflationAttackResult 
 #[test]
 fn test_first_depositor_inflation_attack_is_unprofitable() {
     let donation = 1_000_000u128;
-    for deposit in [donation, donation * 19 / 10] {
-        let result = run_inflation_attack(donation, deposit);
+    for (deposit, attacker_exits_first) in [
+        (donation, false),
+        (donation * 19 / 10, false),
+        (donation, true),
+        (donation * 19 / 10, true),
+    ] {
+        let result = run_inflation_attack(donation, deposit, attacker_exits_first);
         assert!(
             result.attacker_final < result.attacker_initial,
-            "attack profitable with deposit {}: attacker started with {} and ended with {}",
+            "attack profitable with deposit {} (attacker exits first: {}): attacker started \
+             with {} and ended with {}",
             deposit,
+            attacker_exits_first,
             result.attacker_initial,
             result.attacker_final,
         );
@@ -1517,10 +1530,11 @@ fn test_first_depositor_inflation_attack_is_unprofitable() {
         let victim_loss = Uint128::new(deposit) - result.victim_final;
         assert!(
             victim_loss <= attacker_loss,
-            "victim lost {} but attacker only lost {} with deposit {}",
+            "victim lost {} but attacker only lost {} with deposit {} (attacker exits first: {})",
             victim_loss,
             attacker_loss,
             deposit,
+            attacker_exits_first,
         );
     }
 }

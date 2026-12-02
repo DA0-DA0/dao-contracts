@@ -47,7 +47,10 @@ pub(crate) fn amount_to_stake(staked_total: Uint128, balance: Uint128, sent: Uin
         // while nothing is staked, and unstaking the last share resets
         // BALANCE to zero, so balance is zero here unless the pool was
         // funded while empty before those checks existed. in that case
-        // the first staker receives that balance, as before.
+        // the first staker of `x` into a balance of `B` can claim
+        // floor(x * (B + x + 1) / (x + 1)) on exit, not all of it: the
+        // virtual share owns part of `B` (half of it when x = 1), and
+        // that part is locked when the pool empties again.
         sent
     } else {
         let offset = Uint256::from(VIRTUAL_OFFSET);
@@ -255,5 +258,24 @@ mod tests {
         let s = 1_000_000u128;
         let claim = amount_to_claim(Uint128::new(1), Uint128::new(s + 1), Uint128::new(1));
         assert_eq!(claim, Uint128::new((s + 2) / 2));
+    }
+
+    #[test]
+    fn test_first_staker_into_pre_funded_empty_pool() {
+        // a pool funded while empty (only possible before `Fund` was
+        // rejected for empty pools) holds B = 100 with nothing staked.
+        // the first staker is minted 1:1, but the virtual share owns
+        // part of B, so on exit they claim
+        // floor(x * (B + x + 1) / (x + 1)) rather than B + x.
+        let b = Uint128::new(100);
+        let x = Uint128::new(1);
+        assert_eq!(amount_to_stake(Uint128::zero(), b, x), x);
+        // floor(1 * 102 / 2) = 51
+        assert_eq!(amount_to_claim(x, b + x, x), Uint128::new(51));
+
+        let x = Uint128::new(100);
+        assert_eq!(amount_to_stake(Uint128::zero(), b, x), x);
+        // floor(100 * 201 / 101) = 199
+        assert_eq!(amount_to_claim(x, b + x, x), Uint128::new(199));
     }
 }
