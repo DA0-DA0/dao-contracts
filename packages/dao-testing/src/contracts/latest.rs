@@ -313,7 +313,8 @@ pub fn cw_payroll_factory_contract() -> Box<dyn Contract<Empty>> {
         cw_payroll_factory::contract::instantiate,
         cw_payroll_factory::contract::query,
     )
-    .with_reply(cw_payroll_factory::contract::reply);
+    .with_reply(cw_payroll_factory::contract::reply)
+    .with_migrate(cw_payroll_factory::contract::migrate);
     Box::new(contract)
 }
 

@@ -855,3 +855,44 @@ fn test_migrate_update_version() {
     assert_eq!(version.version, CONTRACT_VERSION);
     assert_eq!(version.contract, CONTRACT_NAME);
 }
+
+/// A deployed factory with an admin can be migrated in place.
+#[test]
+fn test_migrate_deployed_factory() {
+    let mut app = App::default();
+    let code_id = app.store_code(cw_payroll_factory_contract());
+    let cw_vesting_code_id = app.store_code(cw_vesting_contract());
+    let factory_addr = app
+        .instantiate_contract(
+            code_id,
+            Addr::unchecked("CREATOR"),
+            &InstantiateMsg {
+                owner: Some(ALICE.to_string()),
+                vesting_code_id: cw_vesting_code_id,
+            },
+            &[],
+            "cw-payroll-factory",
+            Some("CREATOR".to_string()),
+        )
+        .unwrap();
+
+    let new_code_id = app.store_code(cw_payroll_factory_contract());
+    app.migrate_contract(
+        Addr::unchecked("CREATOR"),
+        factory_addr.clone(),
+        &crate::msg::MigrateMsg {},
+        new_code_id,
+    )
+    .unwrap();
+
+    let info = app
+        .wrap()
+        .query_wasm_contract_info(factory_addr.clone())
+        .unwrap();
+    assert_eq!(info.code_id, new_code_id);
+    let code_id: u64 = app
+        .wrap()
+        .query_wasm_smart(factory_addr, &QueryMsg::CodeId {})
+        .unwrap();
+    assert_eq!(code_id, cw_vesting_code_id);
+}
