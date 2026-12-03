@@ -575,7 +575,7 @@
         "additionalProperties": false
       },
       {
-        "description": "Migrates a v2 or later contract to this version. Only the stored contract version changes.",
+        "description": "Migrates a v2 or later contract to this version.\n\nBoth migrations store the virtual share offset and, if nothing is staked, send any reward balance left in the pool to the owner (or leave it in place when there is no owner). See the README.",
         "type": "object",
         "required": [
           "from_compatible"
